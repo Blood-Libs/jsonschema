@@ -78,44 +78,96 @@ priv fn EvalAnnotations.merge_from(mut dst: EvalAnnotations, src: EvalAnnotation
     }
 }
 
-/// Mutable runtime context threaded through validation calls.
+priv fn opt_annots_merge(mut dst: Option<EvalAnnotations>, src: Option<EvalAnnotations>) {
+    if src is .Some(s) {
+        let taken = std.mem.replace<Option<EvalAnnotations>>(mut dst, .None)
+        if taken is .Some(d) {
+            let tmp = move d
+            tmp.merge_from(s)
+            dst = .Some(move tmp)
+        }
+    }
+}
+
+priv fn opt_annots_mark_prop(mut dst: Option<EvalAnnotations>, key: str) {
+    let taken = std.mem.replace<Option<EvalAnnotations>>(mut dst, .None)
+    if taken is .Some(d) {
+        let tmp = move d
+        tmp.mark_prop(key)
+        dst = .Some(move tmp)
+    }
+}
+
+priv fn opt_annots_mark_item(mut dst: Option<EvalAnnotations>, idx: u64) {
+    let taken = std.mem.replace<Option<EvalAnnotations>>(mut dst, .None)
+    if taken is .Some(d) {
+        let tmp = move d
+        tmp.mark_item(idx)
+        dst = .Some(move tmp)
+    }
+}
+
+priv fn opt_annots_mark_prefix(mut dst: Option<EvalAnnotations>, count: u64) {
+    let taken = std.mem.replace<Option<EvalAnnotations>>(mut dst, .None)
+    if taken is .Some(d) {
+        let tmp = move d
+        tmp.mark_prefix(count)
+        dst = .Some(move tmp)
+    }
+}
+
+priv fn opt_annots_set_all_items(mut dst: Option<EvalAnnotations>) {
+    let taken = std.mem.replace<Option<EvalAnnotations>>(mut dst, .None)
+    if taken is .Some(d) {
+        let tmp = move d
+        tmp.all_items = true
+        dst = .Some(move tmp)
+    }
+}
+
+priv fn opt_annots_set_all_props(mut dst: Option<EvalAnnotations>) {
+    let taken = std.mem.replace<Option<EvalAnnotations>>(mut dst, .None)
+    if taken is .Some(d) {
+        let tmp = move d
+        tmp.all_props = true
+        dst = .Some(move tmp)
+    }
+}
+
+/// Mutable runtime context threaded through full validation calls (`validate`, `iter_errors`,
+/// and `is_valid` when `unevaluated*` annotations are present).
 priv struct EvalCtx {
     priv mode: EvalMode,
+    priv failed: bool,
     priv errors: Vec<ValidationError>,
     priv dynamic_scope: Vec<u64>,
     priv depth: u64,
 }
 
+@inline
 priv fn EvalCtx.should_stop(ctx: EvalCtx) -> bool {
     match ctx.mode {
-        .Flag => !ctx.errors.is_empty(),
-        .FirstError => !ctx.errors.is_empty(),
+        .Flag => ctx.failed,
+        .FirstError => ctx.failed || !ctx.errors.is_empty(),
         .AllErrors => false,
     }
 }
 
-priv fn EvalCtx.push_error(mut ctx: EvalCtx, move err: ValidationError) {
-    if ctx.mode is .Flag {
-        // Record lightweight sentinel so `should_stop` triggers immediately.
-        if ctx.errors.is_empty() {
-            ctx.errors.push(ValidationError {
-                instance_path: "",
-                schema_path: "",
-                keyword: "",
-                message: "",
-            })
-        }
-    } else {
-        ctx.errors.push(move err)
-    }
-}
-
-priv fn make_err(node: ObjectNode, instance_path: str, keyword: str, message: str) -> ValidationError {
-    ValidationError {
-        instance_path: instance_path.clone(),
-        schema_path: format_schema_path(node.schema_ptr, keyword),
-        keyword: keyword.clone(),
-        message: message.clone(),
+priv fn EvalCtx.record_failure(
+    mut ctx: EvalCtx,
+    node: ObjectNode,
+    inst_path: str,
+    keyword: str,
+    message: str,
+) {
+    ctx.failed = true
+    if !(ctx.mode is .Flag) {
+        ctx.errors.push(ValidationError {
+            instance_path: inst_path.clone(),
+            schema_path: format_schema_path(node.schema_ptr, keyword),
+            keyword: keyword.clone(),
+            message: message.clone(),
+        })
     }
 }
 
@@ -127,7 +179,8 @@ priv fn format_schema_path(schema_ptr: str, kw: str) -> str {
     }
 }
 
-/// Checks whether a JSON value matches the compiled `type_mask`.
+/// Checks whether a JSON value matches the compiled `type_mask` (zero allocation).
+@inline
 priv fn matches_type_mask(instance: std.json.Value, mask: u8) -> bool {
     match instance {
         .Null => (mask & TYPE_NULL) != 0u8,
@@ -139,10 +192,7 @@ priv fn matches_type_mask(instance: std.json.Value, mask: u8) -> bool {
             if (mask & TYPE_NUMBER) != 0u8 {
                 true
             } else if (mask & TYPE_INTEGER) != 0u8 {
-                match JsonDecimal.parse(value.text) {
-                    .Some(dec) => dec.is_integer(),
-                    .None => false,
-                }
+                is_json_number_integer(value.text)
             } else {
                 false
             }
@@ -173,14 +223,65 @@ priv fn instance_type_name(instance: std.json.Value) -> str {
     }
 }
 
+/// Zero-allocation linear key existence scan for small JSON objects (`n <= 32`).
+@inline
+priv fn obj_has_key_linear(ks: [str], n: u64, target: str) -> bool {
+    for i in 0..n {
+        if ks[i] == target { return true }
+    }
+    false
+}
+
+/// Zero-allocation reverse scan for the last occurrence of `target` in `ks[0..n]` (RFC 8259 last-key-wins).
+@inline
+priv fn obj_find_last_key_linear(ks: [str], n: u64, target: str) -> Option<u64> {
+    loop (j: u64 = n) {
+        if j == 0u64 { break .None }
+        let idx = j - 1u64
+        if ks[idx] == target { break .Some(idx) }
+        continue(idx)
+    }
+}
+
+/// Zero-allocation distinct key count for small JSON objects (`n <= 32`).
+priv fn obj_distinct_count_linear(ks: [str], n: u64) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..n {
+        if is_last_key_at(ks, i, n) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Looks up `key` in a compiled `properties` map: linear scan over `keys_view` when `len <= 12`
+/// (avoids SipHash overhead on small schemas), `SecureMap.get_view_str` otherwise.
+@inline
+priv fn lookup_schema_property(props: std.SecureMap<str, u64>, key: str) -> Option<u64> {
+    let plen = props.len()
+    if plen <= 12u64 {
+        let pks = props.keys_view()
+        let pvs = props.values_view()
+        for i in 0..plen {
+            if pks[i] == key { return .Some(pvs[i]) }
+        }
+        return .None
+    }
+    match props.get_view_str(key) {
+        .Some(nid) => .Some(nid),
+        .None => .None,
+    }
+}
+
 /// Deduplicates object entries (last key wins, matching RFC 8259 / `Value.get_view`).
+/// Used only for large objects (`n > 32`) to preserve O(n) HashDoS resistance.
 priv fn effective_object_map(
     keys: [str],
     values: [std.json.Value],
     sip_key: [u8; 16],
 ) -> std.SecureMap<str, u64> {
     let n = std.num.min<u64>(keys.len, values.len)
-    let m = secure_map_with_key<u64>(sip_key)
+    let m = std.SecureMap.with_key_and_capacity<str, u64>(std.crypto.SipKey.from_bytes(sip_key), n)
     for i in 0..n {
         m.insert(keys[i].clone(), i)
     }
@@ -188,12 +289,13 @@ priv fn effective_object_map(
 }
 
 /// Checks `uniqueItems` for an array slice using structural JSON equality (`1 == 1.0`).
+/// Uses zero-allocation pairwise comparison for arrays up to 32 elements and hash bucketing above that.
 priv fn check_unique_items(elems: [std.json.Value]) -> bool {
     let n = elems.len
-    if n <= 1 { return true }
-    if n <= 32 {
+    if n <= 1u64 { return true }
+    if n <= 32u64 {
         for i in 0..n {
-            for j in (i + 1)..n {
+            for j in (i + 1u64)..n {
                 if json_values_equal(elems[i], elems[j]) { return false }
             }
         }
@@ -259,6 +361,621 @@ priv fn resolve_dynamic_ref_runtime(
     dref.static_target
 }
 
+// ============================================================================
+// ZERO-ALLOCATION PURE BOOLEAN FAST PATH (`is_valid()` when `!needs_annotations`)
+// ============================================================================
+
+/// Validates numeric keywords + optional `type: integer` check in a single zero-allocation pass.
+@inline
+priv fn check_number_keywords_fast(node: ObjectNode, num_text: str, need_int: bool) -> bool {
+    if node.all_bounds_i64 {
+        if parse_fast_i64(num_text) is .Some(iv) {
+            if node.minimum_i64 is .Some(min_i) {
+                if node.exclusive_minimum_bool {
+                    if iv <= min_i { return false }
+                } else {
+                    if iv < min_i { return false }
+                }
+            }
+            if node.maximum_i64 is .Some(max_i) {
+                if node.exclusive_maximum_bool {
+                    if iv >= max_i { return false }
+                } else {
+                    if iv > max_i { return false }
+                }
+            }
+            if node.exclusive_minimum_i64 is .Some(emin_i) {
+                if iv <= emin_i { return false }
+            }
+            if node.exclusive_maximum_i64 is .Some(emax_i) {
+                if iv >= emax_i { return false }
+            }
+            return true
+        }
+    }
+    check_number_keywords_slow(node, num_text, need_int)
+}
+
+/// Zero-allocation arbitrary-precision decimal path (floats, scientific notation, bignums, `multipleOf`).
+@cold
+priv fn check_number_keywords_slow(node: ObjectNode, num_text: str, need_int: bool) -> bool {
+    let nb: [u8] = num_text
+    let nv = match parse_num_view(nb) {
+        .Some(v) => v,
+        .None => return !need_int,
+    }
+    if need_int && !nv.is_int { return false }
+    if node.multiple_of is .Some(div) {
+        if !num_view_is_multiple_of(nv, nb, div) { return false }
+    }
+    if node.maximum is .Some(max_d) {
+        let ord = cmp_num_view_decimal(nv, nb, max_d)
+        if node.exclusive_maximum_bool {
+            if !(ord is .Less) { return false }
+        } else {
+            if ord is .Greater { return false }
+        }
+    }
+    if node.exclusive_maximum is .Some(emax_d) {
+        if !(cmp_num_view_decimal(nv, nb, emax_d) is .Less) { return false }
+    }
+    if node.minimum is .Some(min_d) {
+        let ord = cmp_num_view_decimal(nv, nb, min_d)
+        if node.exclusive_minimum_bool {
+            if !(ord is .Greater) { return false }
+        } else {
+            if ord is .Less { return false }
+        }
+    }
+    if node.exclusive_minimum is .Some(emin_d) {
+        if !(cmp_num_view_decimal(nv, nb, emin_d) is .Greater) { return false }
+    }
+    true
+}
+
+/// Validates string keywords (`minLength`, `maxLength`, `format`, `pattern`) with zero allocation.
+@inline
+priv fn check_string_keywords_fast(node: ObjectNode, s: str) -> bool {
+    if node.max_length.is_some() || node.min_length.is_some() {
+        let blen = s.len()
+        if node.min_length is .Some(min_l) {
+            if blen < min_l { return false }
+        }
+        let max_o1 = match node.max_length {
+            .Some(max_l) => blen <= max_l,
+            .None => true,
+        }
+        let min_o1 = match node.min_length {
+            .Some(min_l) => min_l == 0u64 || (min_l <= 0x3fff_ffff_ffff_ffffu64 && blen >= min_l * 4u64),
+            .None => true,
+        }
+        if !(max_o1 && min_o1) {
+            let cp_len = unicode_codepoint_len(s)
+            if node.max_length is .Some(max_l) && cp_len > max_l { return false }
+            if node.min_length is .Some(min_l) && cp_len < min_l { return false }
+        }
+    }
+    if !(node.format_kind is .None | .Unknown) {
+        if !check_format_kind(node.format_kind, s) { return false }
+    }
+    if node.pattern_regex is .Some(re) {
+        if !re.is_match(s) { return false }
+    }
+    true
+}
+
+/// Pure boolean fast-path evaluator for `SchemaNode` when annotations are NOT needed.
+/// Zero `ValidationError` allocation, zero `inst_path` formatting, zero `EvalAnnotations`,
+/// and zero `dynamic_scope` allocation when `!v.uses_dynamic_scope`.
+priv fn eval_node_fast(
+    v: Validator,
+    start_nid: u64,
+    instance: std.json.Value,
+    mut scope: Vec<u64>,
+    start_depth: u64,
+) -> bool {
+    let node_id = start_nid
+    let depth = start_depth
+    while true {
+        if depth > v.max_depth { return false }
+        match v.nodes[node_id] {
+            .Placeholder => return true,
+            .Bool { value, .. } => return value,
+            .Obj { body } => {
+                if body.is_pure_ref && !v.uses_dynamic_scope {
+                    if body.ref_target is .Some(t) {
+                        node_id = t
+                        depth += 1u64
+                        continue
+                    }
+                }
+                return eval_object_node_fast(v, body, instance, mut scope, depth + 1u64)
+            },
+        }
+    }
+    true
+}
+
+priv fn eval_object_node_fast(
+    v: Validator,
+    node: ObjectNode,
+    instance: std.json.Value,
+    mut scope: Vec<u64>,
+    depth: u64,
+) -> bool {
+    if !v.uses_dynamic_scope {
+        return eval_object_node_fast_body(v, node, instance, mut scope, depth)
+    }
+    let pushed = scope.is_empty() || scope[scope.len() - 1u64] != node.owner_resource
+    if pushed {
+        scope.push(node.owner_resource)
+    }
+    let res = eval_object_node_fast_body(v, node, instance, mut scope, depth)
+    if pushed {
+        let _ = try { scope.pop()? } catch { NotFound {} => 0u64 }
+    }
+    res
+}
+
+priv fn eval_object_node_fast_body(
+    v: Validator,
+    node: ObjectNode,
+    instance: std.json.Value,
+    mut scope: Vec<u64>,
+    depth: u64,
+) -> bool {
+    let flags = node.kw_flags
+    if flags == 0u16 { return true }
+
+    // 1. Cheap scalar checks: type, const, enum
+    let deferred_int_check = false
+    if (flags & KW_TYPE) != 0u16 {
+        let mask = node.type_mask
+        match instance {
+            .Null => if (mask & TYPE_NULL) == 0u8 { return false },
+            .Bool { .. } => if (mask & TYPE_BOOLEAN) == 0u8 { return false },
+            .Str { .. } => if (mask & TYPE_STRING) == 0u8 { return false },
+            .List { .. } => if (mask & TYPE_ARRAY) == 0u8 { return false },
+            .Object { .. } => if (mask & TYPE_OBJECT) == 0u8 { return false },
+            .Number { value } => {
+                if (mask & TYPE_NUMBER) == 0u8 {
+                    if (mask & TYPE_INTEGER) == 0u8 { return false }
+                    if (flags & KW_NUMBER) != 0u16 {
+                        deferred_int_check = true
+                    } else if !is_json_number_integer(value.text) {
+                        return false
+                    }
+                }
+            },
+        }
+    }
+
+    if (flags & KW_CONST) != 0u16 {
+        if node.const_value is .Some(cval) {
+            if !json_values_equal(instance, cval) { return false }
+        }
+    }
+
+    if (flags & KW_ENUM) != 0u16 {
+        if node.enum_values is .Some(elist) {
+            let matched = for i in 0..elist.len() {
+                if json_values_equal(instance, elist[i]) { break true }
+            } else {
+                false
+            }
+            if !matched { return false }
+        }
+    }
+
+    // 2. Reference keywords ($ref, $recursiveRef, $dynamicRef)
+    if (flags & KW_REF) != 0u16 {
+        if node.ref_target is .Some(target_nid) {
+            if !eval_node_fast(v, target_nid, instance, mut scope, depth) { return false }
+        }
+        if node.recursive_ref_target is .Some(static_nid) {
+            let resolved_nid = resolve_recursive_ref_runtime(v, node.owner_resource, static_nid, scope)
+            if !eval_node_fast(v, resolved_nid, instance, mut scope, depth) { return false }
+        }
+        if node.dynamic_ref is .Some(dref) {
+            let resolved_nid = resolve_dynamic_ref_runtime(v, dref, scope)
+            if !eval_node_fast(v, resolved_nid, instance, mut scope, depth) { return false }
+        }
+    }
+
+    // 3. Single type-directed dispatch for Number / String / Array / Object keywords
+    match instance {
+        .Null | .Bool { .. } => {},
+        .Number { value: num } => {
+            if (flags & KW_NUMBER) != 0u16 {
+                if !check_number_keywords_fast(node, num.text, deferred_int_check) { return false }
+            }
+        },
+        .Str { value: s } => {
+            if (flags & KW_STRING) != 0u16 {
+                if !check_string_keywords_fast(node, s) { return false }
+            }
+        },
+        .List { items } => {
+            if (flags & KW_ARRAY) != 0u16 {
+                let elems: [std.json.Value] = items.view_of()
+                let len = elems.len
+                if node.max_items is .Some(max_i) && len > max_i { return false }
+                if node.min_items is .Some(min_i) && len < min_i { return false }
+                if node.unique_items && !check_unique_items(elems) { return false }
+
+                if node.has_prefix_items {
+                    let pcount = std.num.min<u64>(len, node.prefix_items.len())
+                    for i in 0..pcount {
+                        if !eval_node_fast(v, node.prefix_items[i], elems[i], mut scope, depth) { return false }
+                    }
+                    if len > node.prefix_items.len() {
+                        if node.draft is .Draft202012 {
+                            if node.items_schema is .Some(item_nid) {
+                                for i in node.prefix_items.len()..len {
+                                    if !eval_node_fast(v, item_nid, elems[i], mut scope, depth) { return false }
+                                }
+                            }
+                        } else {
+                            if node.additional_items is .Some(add_nid) {
+                                for i in node.prefix_items.len()..len {
+                                    if !eval_node_fast(v, add_nid, elems[i], mut scope, depth) { return false }
+                                }
+                            }
+                        }
+                    }
+                } else if node.items_schema is .Some(item_nid) {
+                    for i in 0..len {
+                        if !eval_node_fast(v, item_nid, elems[i], mut scope, depth) { return false }
+                    }
+                }
+
+                if node.contains is .Some(c_nid) {
+                    let min_c = match node.min_contains { .Some(m) => m, .None => 1u64 }
+                    let matches: u64 = 0u64
+                    for i in 0..len {
+                        if eval_node_fast(v, c_nid, elems[i], mut scope, depth) {
+                            matches += 1u64
+                            if node.max_contains is .Some(max_c) {
+                                if matches > max_c { return false }
+                            } else if matches >= min_c {
+                                break
+                            }
+                        }
+                    }
+                    if matches < min_c { return false }
+                    if node.max_contains is .Some(max_c) && matches > max_c { return false }
+                }
+            }
+        },
+        .Object { keys, values } => {
+            if (flags & KW_OBJECT) != 0u16 {
+                let ks: [str] = keys.view_of()
+                let vs: [std.json.Value] = values.view_of()
+                let n = std.num.min<u64>(ks.len, vs.len)
+                if n <= 32u64 {
+                    if !eval_object_small_fast(v, node, instance, ks, vs, n, mut scope, depth) {
+                        return false
+                    }
+                } else {
+                    if !eval_object_large_fast(v, node, instance, ks, vs, mut scope, depth) {
+                        return false
+                    }
+                }
+            }
+        },
+    }
+
+    // 4. Combinators: allOf, anyOf, oneOf, not, if/then/else
+    if (flags & KW_COMBINATORS) != 0u16 {
+        for i in 0..node.all_of.len() {
+            if !eval_node_fast(v, node.all_of[i], instance, mut scope, depth) { return false }
+        }
+        if !node.any_of.is_empty() {
+            let any_passed = for i in 0..node.any_of.len() {
+                if eval_node_fast(v, node.any_of[i], instance, mut scope, depth) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !any_passed { return false }
+        }
+        if !node.one_of.is_empty() {
+            let matched_count: u64 = 0u64
+            for i in 0..node.one_of.len() {
+                if eval_node_fast(v, node.one_of[i], instance, mut scope, depth) {
+                    matched_count += 1u64
+                    if matched_count > 1u64 { return false }
+                }
+            }
+            if matched_count != 1u64 { return false }
+        }
+        if node.not_schema is .Some(not_nid) {
+            if eval_node_fast(v, not_nid, instance, mut scope, depth) { return false }
+        }
+        if node.if_schema is .Some(if_nid) {
+            if eval_node_fast(v, if_nid, instance, mut scope, depth) {
+                if node.then_schema is .Some(then_nid) {
+                    if !eval_node_fast(v, then_nid, instance, mut scope, depth) { return false }
+                }
+            } else {
+                if node.else_schema is .Some(else_nid) {
+                    if !eval_node_fast(v, else_nid, instance, mut scope, depth) { return false }
+                }
+            }
+        }
+    }
+
+    true
+}
+
+/// Zero-allocation single-pass small-object fast path (`n <= 32`) using 64-bit `seen_props` /
+/// `required_prop_mask` bitmasks to validate `properties`, `required`, and `additionalProperties`
+/// without `SecureMap` allocation or quadratic duplicate-key scans on known properties.
+@inline
+priv fn eval_object_small_fast(
+    v: Validator,
+    node: ObjectNode,
+    instance: std.json.Value,
+    ks: [str],
+    vs: [std.json.Value],
+    n: u64,
+    mut scope: Vec<u64>,
+    depth: u64,
+) -> bool {
+    if n < node.required_distinct_count { return false }
+    if node.min_properties is .Some(min_p) && n < min_p { return false }
+
+    if !node.fast_props_mask_ok
+        || !node.pattern_properties.is_empty()
+        || node.property_names.is_some()
+        || node.max_properties.is_some()
+        || node.min_properties.is_some() {
+        return eval_object_complex_small_fast(v, node, instance, ks, vs, n, mut scope, depth)
+    }
+
+    // Any required key outside `node.properties` (rare).
+    for i in 0..node.extra_required.len() {
+        if !obj_has_key_linear(ks, n, node.extra_required[i]) { return false }
+    }
+    for i in 0..node.dependent_required.len() {
+        let dep = node.dependent_required[i]
+        if obj_has_key_linear(ks, n, dep.key) {
+            for j in 0..dep.required.len() {
+                if !obj_has_key_linear(ks, n, dep.required[j]) { return false }
+            }
+        }
+    }
+
+    let pks = node.properties.keys_view()
+    let pvs = node.properties.values_view()
+    let plen = pks.len
+
+    if node.additional_properties.is_none() && plen <= n {
+        // Subset path: iterate the smaller schema `properties` set and check required bits inline.
+        for p in 0..plen {
+            if obj_find_last_key_linear(ks, n, pks[p]) is .Some(val_idx) {
+                if !eval_node_fast(v, pvs[p], vs[val_idx], mut scope, depth) { return false }
+            } else if (node.required_prop_mask & (1u64 << p)) != 0u64 {
+                return false
+            }
+        }
+    } else {
+        // Single reverse pass (last key wins): deduplicates known properties in O(1) via `seen_props`
+        // and verifies all required properties in 1 bitwise comparison at exit.
+        let seen_props: u64 = 0u64
+        let linear_props = plen <= 16u64
+        loop (rem: u64 = n) {
+            if rem == 0u64 { break }
+            let i = rem - 1u64
+            let k = ks[i]
+            let found_p: Option<u64> = if linear_props {
+                for p in 0..plen {
+                    if pks[p] == k { break .Some(p) }
+                } else {
+                    .None
+                }
+            } else {
+                node.properties.index_of_str_opt(k)
+            }
+            match found_p {
+                .Some(p) => {
+                    let bit = 1u64 << p
+                    if (seen_props & bit) == 0u64 {
+                        seen_props = seen_props | bit
+                        if !eval_node_fast(v, pvs[p], vs[i], mut scope, depth) { return false }
+                    }
+                },
+                .None => {
+                    if node.additional_properties_is_false {
+                        return false
+                    } else if !node.additional_properties_is_true {
+                        if node.additional_properties is .Some(add_nid) {
+                            if is_last_key_at(ks, i, n) {
+                                if !eval_node_fast(v, add_nid, vs[i], mut scope, depth) { return false }
+                            }
+                        }
+                    }
+                },
+            }
+            continue(i)
+        }
+        if (seen_props & node.required_prop_mask) != node.required_prop_mask { return false }
+    }
+
+    for i in 0..node.dependent_schemas.len() {
+        let dep = node.dependent_schemas[i]
+        if obj_has_key_linear(ks, n, dep.key) {
+            if !eval_node_fast(v, dep.schema_node, instance, mut scope, depth) { return false }
+        }
+    }
+    true
+}
+
+/// Cold small-object path handling schemas with `patternProperties`, `propertyNames`,
+/// `minProperties`/`maxProperties`, no `properties`, or `properties.len() > 64`.
+@cold
+priv fn eval_object_complex_small_fast(
+    v: Validator,
+    node: ObjectNode,
+    instance: std.json.Value,
+    ks: [str],
+    vs: [std.json.Value],
+    n: u64,
+    mut scope: Vec<u64>,
+    depth: u64,
+) -> bool {
+    for i in 0..node.required.len() {
+        if !obj_has_key_linear(ks, n, node.required[i]) { return false }
+    }
+    for i in 0..node.dependent_required.len() {
+        let dep = node.dependent_required[i]
+        if obj_has_key_linear(ks, n, dep.key) {
+            for j in 0..dep.required.len() {
+                if !obj_has_key_linear(ks, n, dep.required[j]) { return false }
+            }
+        }
+    }
+    if node.max_properties.is_some() || node.min_properties.is_some() {
+        let prop_count = obj_distinct_count_linear(ks, n)
+        if node.max_properties is .Some(max_p) && prop_count > max_p { return false }
+        if node.min_properties is .Some(min_p) && prop_count < min_p { return false }
+    }
+
+    let has_props = !node.properties.is_empty()
+    let has_pprops = !node.pattern_properties.is_empty()
+    let has_add = node.additional_properties.is_some()
+    if has_props || has_pprops || has_add || node.property_names.is_some() {
+        for i in 0..n {
+            if !is_last_key_at(ks, i, n) { continue }
+            let k = ks[i]
+            if node.property_names is .Some(pn_nid) {
+                let key_val: std.json.Value = .Str { value: k.clone() }
+                if !eval_node_fast(v, pn_nid, key_val, mut scope, depth) { return false }
+            }
+            let matched_here = false
+            if has_props {
+                if lookup_schema_property(node.properties, k) is .Some(prop_nid) {
+                    matched_here = true
+                    if !eval_node_fast(v, prop_nid, vs[i], mut scope, depth) { return false }
+                }
+            }
+            if has_pprops {
+                for p in 0..node.pattern_properties.len() {
+                    let entry = node.pattern_properties[p]
+                    if entry.regex.is_match(k) {
+                        matched_here = true
+                        if !eval_node_fast(v, entry.schema_node, vs[i], mut scope, depth) { return false }
+                    }
+                }
+            }
+            if !matched_here {
+                if node.additional_properties_is_false {
+                    return false
+                } else if !node.additional_properties_is_true {
+                    if node.additional_properties is .Some(add_nid) {
+                        if !eval_node_fast(v, add_nid, vs[i], mut scope, depth) { return false }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..node.dependent_schemas.len() {
+        let dep = node.dependent_schemas[i]
+        if obj_has_key_linear(ks, n, dep.key) {
+            if !eval_node_fast(v, dep.schema_node, instance, mut scope, depth) { return false }
+        }
+    }
+    true
+}
+
+/// Cold HashDoS-safe `SecureMap` path for large JSON objects (`n > 32`), kept out-of-line
+/// so its stack frame and drop glue never penalize the hot small-object path.
+@cold
+priv fn eval_object_large_fast(
+    v: Validator,
+    node: ObjectNode,
+    instance: std.json.Value,
+    ks: [str],
+    vs: [std.json.Value],
+    mut scope: Vec<u64>,
+    depth: u64,
+) -> bool {
+    let obj_map = effective_object_map(ks, vs, v.sip_key)
+    let prop_count = obj_map.len()
+    if node.max_properties is .Some(max_p) && prop_count > max_p { return false }
+    if node.min_properties is .Some(min_p) && prop_count < min_p { return false }
+
+    for i in 0..node.required.len() {
+        if !obj_map.contains_str(node.required[i]) { return false }
+    }
+    for i in 0..node.dependent_required.len() {
+        let dep = node.dependent_required[i]
+        if obj_map.contains_str(dep.key) {
+            for j in 0..dep.required.len() {
+                if !obj_map.contains_str(dep.required[j]) { return false }
+            }
+        }
+    }
+
+    let obj_keys = obj_map.keys_view()
+    let obj_idxs = obj_map.values_view()
+    if node.property_names is .Some(pn_nid) {
+        for i in 0..obj_keys.len {
+            let key_val: std.json.Value = .Str { value: obj_keys[i].clone() }
+            if !eval_node_fast(v, pn_nid, key_val, mut scope, depth) { return false }
+        }
+    }
+
+    let has_props = !node.properties.is_empty()
+    let has_pprops = !node.pattern_properties.is_empty()
+    let has_add = node.additional_properties.is_some()
+    if has_props || has_pprops || has_add {
+        for i in 0..obj_keys.len {
+            let k = obj_keys[i]
+            let val_idx = obj_idxs[i]
+            let matched_here = false
+            if has_props {
+                if lookup_schema_property(node.properties, k) is .Some(prop_nid) {
+                    matched_here = true
+                    if !eval_node_fast(v, prop_nid, vs[val_idx], mut scope, depth) { return false }
+                }
+            }
+            if has_pprops {
+                for p in 0..node.pattern_properties.len() {
+                    let entry = node.pattern_properties[p]
+                    if entry.regex.is_match(k) {
+                        matched_here = true
+                        if !eval_node_fast(v, entry.schema_node, vs[val_idx], mut scope, depth) { return false }
+                    }
+                }
+            }
+            if !matched_here {
+                if node.additional_properties_is_false {
+                    return false
+                } else if !node.additional_properties_is_true {
+                    if node.additional_properties is .Some(add_nid) {
+                        if !eval_node_fast(v, add_nid, vs[val_idx], mut scope, depth) { return false }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..node.dependent_schemas.len() {
+        let dep = node.dependent_schemas[i]
+        if obj_map.contains_str(dep.key) {
+            if !eval_node_fast(v, dep.schema_node, instance, mut scope, depth) { return false }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// FULL EVALUATOR (`validate`, `iter_errors`, and `unevaluated*` annotation tracking)
+// ============================================================================
+
 /// Evaluates `node_id` against `instance` at `inst_path`.
 /// Returns `(is_valid, Option<EvalAnnotations>)` where annotations are returned only when
 /// `is_valid && collect_annots`.
@@ -271,15 +988,18 @@ priv fn eval_node(
     collect_annots: bool,
 ) -> (bool, Option<EvalAnnotations>) {
     if ctx.depth > v.max_depth {
-        ctx.push_error(ValidationError {
-            instance_path: inst_path.clone(),
-            schema_path: "#",
-            keyword: "recursion",
-            message: "maximum validation depth exceeded",
-        })
+        ctx.failed = true
+        if !(ctx.mode is .Flag) {
+            ctx.errors.push(ValidationError {
+                instance_path: inst_path.clone(),
+                schema_path: "#",
+                keyword: "recursion",
+                message: "maximum validation depth exceeded",
+            })
+        }
         return (false, .None)
     }
-    ctx.depth += 1
+    ctx.depth += 1u64
 
     let result = match v.nodes[node_id] {
         .Placeholder => (true, if collect_annots { .Some(empty_annotations(v.sip_key)) } else { .None }),
@@ -288,19 +1008,31 @@ priv fn eval_node(
             if value {
                 (true, if collect_annots { .Some(empty_annotations(v.sip_key)) } else { .None })
             } else {
-                ctx.push_error(ValidationError {
-                    instance_path: inst_path.clone(),
-                    schema_path: format_schema_path(schema_ptr, ""),
-                    keyword: "false",
-                    message: "schema is false; no value is valid",
-                })
+                ctx.failed = true
+                if !(ctx.mode is .Flag) {
+                    ctx.errors.push(ValidationError {
+                        instance_path: inst_path.clone(),
+                        schema_path: format_schema_path(schema_ptr, ""),
+                        keyword: "false",
+                        message: "schema is false; no value is valid",
+                    })
+                }
                 (false, .None)
             }
         },
-        .Obj { body } => eval_object_node(v, body, instance, inst_path, mut ctx, collect_annots),
+        .Obj { body } => {
+            // In `.Flag` mode, if neither parent nor this subgraph needs annotations, drop to zero-alloc fast path!
+            if (ctx.mode is .Flag) && !collect_annots && !body.needs_annotations {
+                let ok = eval_object_node_fast(v, body, instance, mut ctx.dynamic_scope, ctx.depth)
+                if !ok { ctx.failed = true }
+                (ok, .None)
+            } else {
+                eval_object_node(v, body, instance, inst_path, mut ctx, collect_annots)
+            }
+        },
     }
 
-    ctx.depth -= 1
+    ctx.depth -= 1u64
     result
 }
 
@@ -310,18 +1042,21 @@ priv fn eval_subschema_probe(
     v: Validator,
     node_id: u64,
     instance: std.json.Value,
-    inst_path: str,
-    parent_scope: Vec<u64>,
+    mut parent_scope: Vec<u64>,
     parent_depth: u64,
     collect_annots: bool,
 ) -> (bool, Option<EvalAnnotations>) {
+    if !collect_annots && !v.needs_annotations {
+        return (eval_node_fast(v, node_id, instance, mut parent_scope, parent_depth), .None)
+    }
     let sub_ctx = EvalCtx {
         mode: .Flag,
+        failed: false,
         errors: Vec.new<ValidationError>(),
-        dynamic_scope: parent_scope.clone(),
+        dynamic_scope: if v.uses_dynamic_scope { parent_scope.clone() } else { Vec.new<u64>() },
         depth: parent_depth,
     }
-    eval_node(v, node_id, instance, inst_path, mut sub_ctx, collect_annots)
+    eval_node(v, node_id, instance, "", mut sub_ctx, collect_annots)
 }
 
 /// Core evaluation routine for a compiled `ObjectNode`.
@@ -333,69 +1068,78 @@ priv fn eval_object_node(
     mut ctx: EvalCtx,
     parent_collect_annots: bool,
 ) -> (bool, Option<EvalAnnotations>) {
-    // Push owner resource onto dynamic scope if entering a new resource.
-    let pushed_scope = ctx.dynamic_scope.is_empty()
-        || ctx.dynamic_scope[ctx.dynamic_scope.len() - 1] != node.owner_resource
+    // Push owner resource onto dynamic scope only when schema uses dynamic/recursive refs.
+    let pushed_scope = v.uses_dynamic_scope
+        && (ctx.dynamic_scope.is_empty()
+            || ctx.dynamic_scope[ctx.dynamic_scope.len() - 1u64] != node.owner_resource)
     if pushed_scope {
         ctx.dynamic_scope.push(node.owner_resource)
     }
 
     let need_annots = parent_collect_annots || node.has_unevaluated
-    let annots = empty_annotations(v.sip_key)
+    let annots: Option<EvalAnnotations> = if need_annots { .Some(empty_annotations(v.sip_key)) } else { .None }
     let ok = true
+    let is_flag = ctx.mode is .Flag
+    let flags = node.kw_flags
 
     // --- 1. Reference keywords ($ref, $recursiveRef, $dynamicRef) ---
-    if node.ref_target is .Some(target_nid) {
-        let (sub_ok, sub_ann) = eval_node(v, target_nid, instance, inst_path, mut ctx, need_annots)
-        if !sub_ok {
-            ok = false
-        } else if need_annots {
-            if sub_ann is .Some(a) { annots.merge_from(a) }
+    if (flags & KW_REF) != 0u16 {
+        if node.ref_target is .Some(target_nid) {
+            let (sub_ok, sub_ann) = eval_node(v, target_nid, instance, inst_path, mut ctx, need_annots)
+            if !sub_ok {
+                ok = false
+            } else if need_annots {
+                opt_annots_merge(mut annots, sub_ann)
+            }
+            if !ok && ctx.should_stop() {
+                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                return (false, .None)
+            }
         }
-        if !ok && ctx.should_stop() {
-            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-            return (false, .None)
-        }
-    }
 
-    if node.recursive_ref_target is .Some(static_nid) {
-        let resolved_nid = resolve_recursive_ref_runtime(v, node.owner_resource, static_nid, ctx.dynamic_scope)
-        let (sub_ok, sub_ann) = eval_node(v, resolved_nid, instance, inst_path, mut ctx, need_annots)
-        if !sub_ok {
-            ok = false
-        } else if need_annots {
-            if sub_ann is .Some(a) { annots.merge_from(a) }
+        if node.recursive_ref_target is .Some(static_nid) {
+            let resolved_nid = resolve_recursive_ref_runtime(v, node.owner_resource, static_nid, ctx.dynamic_scope)
+            let (sub_ok, sub_ann) = eval_node(v, resolved_nid, instance, inst_path, mut ctx, need_annots)
+            if !sub_ok {
+                ok = false
+            } else if need_annots {
+                opt_annots_merge(mut annots, sub_ann)
+            }
+            if !ok && ctx.should_stop() {
+                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                return (false, .None)
+            }
         }
-        if !ok && ctx.should_stop() {
-            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-            return (false, .None)
-        }
-    }
 
-    if node.dynamic_ref is .Some(dref) {
-        let resolved_nid = resolve_dynamic_ref_runtime(v, dref, ctx.dynamic_scope)
-        let (sub_ok, sub_ann) = eval_node(v, resolved_nid, instance, inst_path, mut ctx, need_annots)
-        if !sub_ok {
-            ok = false
-        } else if need_annots {
-            if sub_ann is .Some(a) { annots.merge_from(a) }
-        }
-        if !ok && ctx.should_stop() {
-            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-            return (false, .None)
+        if node.dynamic_ref is .Some(dref) {
+            let resolved_nid = resolve_dynamic_ref_runtime(v, dref, ctx.dynamic_scope)
+            let (sub_ok, sub_ann) = eval_node(v, resolved_nid, instance, inst_path, mut ctx, need_annots)
+            if !sub_ok {
+                ok = false
+            } else if need_annots {
+                opt_annots_merge(mut annots, sub_ann)
+            }
+            if !ok && ctx.should_stop() {
+                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                return (false, .None)
+            }
         }
     }
 
     // --- 2. Type, enum, const ---
-    if node.type_mask != 0u8 {
+    if (flags & KW_TYPE) != 0u16 {
         if !matches_type_mask(instance, node.type_mask) {
             ok = false
-            ctx.push_error(make_err(
-                node,
-                inst_path,
-                "type",
-                "expected ${describe_type_mask(node.type_mask)}, got ${instance_type_name(instance)}",
-            ))
+            if is_flag {
+                ctx.failed = true
+            } else {
+                ctx.record_failure(
+                    node,
+                    inst_path,
+                    "type",
+                    "expected ${describe_type_mask(node.type_mask)}, got ${instance_type_name(instance)}",
+                )
+            }
             if ctx.should_stop() {
                 if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                 return (false, .None)
@@ -403,61 +1147,58 @@ priv fn eval_object_node(
         }
     }
 
-    if node.enum_values is .Some(elist) {
-        let matched = for i in 0..elist.len() {
-            if json_values_equal(instance, elist[i]) { break true }
-        } else {
-            false
-        }
-        if !matched {
-            ok = false
-            ctx.push_error(make_err(
-                node,
-                inst_path,
-                "enum",
-                "value is not one of the allowed enum variants",
-            ))
-            if ctx.should_stop() {
-                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                return (false, .None)
+    if (flags & KW_ENUM) != 0u16 {
+        if node.enum_values is .Some(elist) {
+            let matched = for i in 0..elist.len() {
+                if json_values_equal(instance, elist[i]) { break true }
+            } else {
+                false
+            }
+            if !matched {
+                ok = false
+                if is_flag {
+                    ctx.failed = true
+                } else {
+                    ctx.record_failure(node, inst_path, "enum", "value is not one of the allowed enum variants")
+                }
+                if ctx.should_stop() {
+                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                    return (false, .None)
+                }
             }
         }
     }
 
-    if node.const_value is .Some(cval) {
-        if !json_values_equal(instance, cval) {
-            ok = false
-            ctx.push_error(make_err(
-                node,
-                inst_path,
-                "const",
-                "value does not match const constraint",
-            ))
-            if ctx.should_stop() {
-                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                return (false, .None)
+    if (flags & KW_CONST) != 0u16 {
+        if node.const_value is .Some(cval) {
+            if !json_values_equal(instance, cval) {
+                ok = false
+                if is_flag {
+                    ctx.failed = true
+                } else {
+                    ctx.record_failure(node, inst_path, "const", "value does not match const constraint")
+                }
+                if ctx.should_stop() {
+                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                    return (false, .None)
+                }
             }
         }
     }
 
     // --- 3. Numeric keywords ---
-    if instance is .Number { value: num } {
-        let has_num_kw = node.multiple_of.is_some()
-            || node.maximum.is_some()
-            || node.exclusive_maximum.is_some()
-            || node.minimum.is_some()
-            || node.exclusive_minimum.is_some()
-        if has_num_kw {
-            if JsonDecimal.parse(num.text) is .Some(dec) {
+    if (flags & KW_NUMBER) != 0u16 {
+        if instance is .Number { value: num } {
+            let nb: [u8] = num.text
+            if parse_num_view(nb) is .Some(nv) {
                 if node.multiple_of is .Some(div) {
-                    if !dec.is_multiple_of(div) {
+                    if !num_view_is_multiple_of(nv, nb, div) {
                         ok = false
-                        ctx.push_error(make_err(
-                            node,
-                            inst_path,
-                            "multipleOf",
-                            "${num.text} is not a multiple of divisor",
-                        ))
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            ctx.record_failure(node, inst_path, "multipleOf", "${num.text} is not a multiple of divisor")
+                        }
                         if ctx.should_stop() {
                             if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                             return (false, .None)
@@ -465,7 +1206,7 @@ priv fn eval_object_node(
                     }
                 }
                 if node.maximum is .Some(max_d) {
-                    let ord = dec.cmp(max_d)
+                    let ord = cmp_num_view_decimal(nv, nb, max_d)
                     let bad = if node.exclusive_maximum_bool {
                         !(ord is .Less)
                     } else {
@@ -473,13 +1214,12 @@ priv fn eval_object_node(
                     }
                     if bad {
                         ok = false
-                        let kw = if node.exclusive_maximum_bool { "exclusiveMaximum" } else { "maximum" }
-                        ctx.push_error(make_err(
-                            node,
-                            inst_path,
-                            kw,
-                            "${num.text} exceeds maximum bound",
-                        ))
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            let kw = if node.exclusive_maximum_bool { "exclusiveMaximum" } else { "maximum" }
+                            ctx.record_failure(node, inst_path, kw, "${num.text} exceeds maximum bound")
+                        }
                         if ctx.should_stop() {
                             if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                             return (false, .None)
@@ -487,14 +1227,18 @@ priv fn eval_object_node(
                     }
                 }
                 if node.exclusive_maximum is .Some(emax_d) {
-                    if !(dec.cmp(emax_d) is .Less) {
+                    if !(cmp_num_view_decimal(nv, nb, emax_d) is .Less) {
                         ok = false
-                        ctx.push_error(make_err(
-                            node,
-                            inst_path,
-                            "exclusiveMaximum",
-                            "${num.text} must be strictly less than exclusiveMaximum",
-                        ))
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            ctx.record_failure(
+                                node,
+                                inst_path,
+                                "exclusiveMaximum",
+                                "${num.text} must be strictly less than exclusiveMaximum",
+                            )
+                        }
                         if ctx.should_stop() {
                             if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                             return (false, .None)
@@ -502,7 +1246,7 @@ priv fn eval_object_node(
                     }
                 }
                 if node.minimum is .Some(min_d) {
-                    let ord = dec.cmp(min_d)
+                    let ord = cmp_num_view_decimal(nv, nb, min_d)
                     let bad = if node.exclusive_minimum_bool {
                         !(ord is .Greater)
                     } else {
@@ -510,13 +1254,12 @@ priv fn eval_object_node(
                     }
                     if bad {
                         ok = false
-                        let kw = if node.exclusive_minimum_bool { "exclusiveMinimum" } else { "minimum" }
-                        ctx.push_error(make_err(
-                            node,
-                            inst_path,
-                            kw,
-                            "${num.text} is below minimum bound",
-                        ))
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            let kw = if node.exclusive_minimum_bool { "exclusiveMinimum" } else { "minimum" }
+                            ctx.record_failure(node, inst_path, kw, "${num.text} is below minimum bound")
+                        }
                         if ctx.should_stop() {
                             if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                             return (false, .None)
@@ -524,14 +1267,18 @@ priv fn eval_object_node(
                     }
                 }
                 if node.exclusive_minimum is .Some(emin_d) {
-                    if !(dec.cmp(emin_d) is .Greater) {
+                    if !(cmp_num_view_decimal(nv, nb, emin_d) is .Greater) {
                         ok = false
-                        ctx.push_error(make_err(
-                            node,
-                            inst_path,
-                            "exclusiveMinimum",
-                            "${num.text} must be strictly greater than exclusiveMinimum",
-                        ))
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            ctx.record_failure(
+                                node,
+                                inst_path,
+                                "exclusiveMinimum",
+                                "${num.text} must be strictly greater than exclusiveMinimum",
+                            )
+                        }
                         if ctx.should_stop() {
                             if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                             return (false, .None)
@@ -543,308 +1290,245 @@ priv fn eval_object_node(
     }
 
     // --- 4. String keywords ---
-    if instance is .Str { value: s } {
-        if node.max_length.is_some() || node.min_length.is_some() {
-            let cp_len = unicode_codepoint_len(s)
-            if node.max_length is .Some(max_l) {
-                if cp_len > max_l {
+    if (flags & KW_STRING) != 0u16 {
+        if instance is .Str { value: s } {
+            if node.max_length.is_some() || node.min_length.is_some() {
+                let cp_len = unicode_codepoint_len(s)
+                if node.max_length is .Some(max_l) {
+                    if cp_len > max_l {
+                        ok = false
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            ctx.record_failure(
+                                node,
+                                inst_path,
+                                "maxLength",
+                                "string length ${cp_len} exceeds maxLength ${max_l}",
+                            )
+                        }
+                        if ctx.should_stop() {
+                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                            return (false, .None)
+                        }
+                    }
+                }
+                if node.min_length is .Some(min_l) {
+                    if cp_len < min_l {
+                        ok = false
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            ctx.record_failure(
+                                node,
+                                inst_path,
+                                "minLength",
+                                "string length ${cp_len} is less than minLength ${min_l}",
+                            )
+                        }
+                        if ctx.should_stop() {
+                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                            return (false, .None)
+                        }
+                    }
+                }
+            }
+
+            if node.pattern_regex is .Some(re) {
+                if !re.is_match(s) {
                     ok = false
-                    ctx.push_error(make_err(
-                        node,
-                        inst_path,
-                        "maxLength",
-                        "string length ${cp_len} exceeds maxLength ${max_l}",
-                    ))
+                    if is_flag {
+                        ctx.failed = true
+                    } else {
+                        let ptxt = match node.pattern_text { .Some(p) => p, .None => "" }
+                        ctx.record_failure(node, inst_path, "pattern", "string does not match pattern /${ptxt}/")
+                    }
                     if ctx.should_stop() {
                         if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                         return (false, .None)
                     }
                 }
             }
-            if node.min_length is .Some(min_l) {
-                if cp_len < min_l {
+
+            if !(node.format_kind is .None | .Unknown) {
+                if !check_format_kind(node.format_kind, s) {
                     ok = false
-                    ctx.push_error(make_err(
-                        node,
-                        inst_path,
-                        "minLength",
-                        "string length ${cp_len} is less than minLength ${min_l}",
-                    ))
+                    if is_flag {
+                        ctx.failed = true
+                    } else {
+                        let fname = match node.format_name { .Some(f) => f, .None => "" }
+                        ctx.record_failure(node, inst_path, "format", "string is not a valid '${fname}'")
+                    }
                     if ctx.should_stop() {
                         if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                         return (false, .None)
                     }
-                }
-            }
-        }
-
-        if node.pattern_regex is .Some(re) {
-            if !re.is_match(s) {
-                ok = false
-                let ptxt = match node.pattern_text { .Some(p) => p, .None => "" }
-                ctx.push_error(make_err(
-                    node,
-                    inst_path,
-                    "pattern",
-                    "string does not match pattern /${ptxt}/",
-                ))
-                if ctx.should_stop() {
-                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                    return (false, .None)
-                }
-            }
-        }
-
-        if node.format_name is .Some(fname) {
-            if !check_format_for_draft(node.draft, fname, s) {
-                ok = false
-                ctx.push_error(make_err(
-                    node,
-                    inst_path,
-                    "format",
-                    "string is not a valid '${fname}'",
-                ))
-                if ctx.should_stop() {
-                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                    return (false, .None)
                 }
             }
         }
     }
 
     // --- 5. Array keywords ---
-    if instance is .List { items } {
-        let elems: [std.json.Value] = items.view_of()
-        let len = elems.len
+    if (flags & KW_ARRAY) != 0u16 {
+        if instance is .List { items } {
+            let elems: [std.json.Value] = items.view_of()
+            let len = elems.len
 
-        if node.max_items is .Some(max_i) {
-            if len > max_i {
-                ok = false
-                ctx.push_error(make_err(
-                    node,
-                    inst_path,
-                    "maxItems",
-                    "array length ${len} exceeds maxItems ${max_i}",
-                ))
-                if ctx.should_stop() {
-                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                    return (false, .None)
-                }
-            }
-        }
-        if node.min_items is .Some(min_i) {
-            if len < min_i {
-                ok = false
-                ctx.push_error(make_err(
-                    node,
-                    inst_path,
-                    "minItems",
-                    "array length ${len} is less than minItems ${min_i}",
-                ))
-                if ctx.should_stop() {
-                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                    return (false, .None)
-                }
-            }
-        }
-        if node.unique_items {
-            if !check_unique_items(elems) {
-                ok = false
-                ctx.push_error(make_err(
-                    node,
-                    inst_path,
-                    "uniqueItems",
-                    "array contains duplicate items",
-                ))
-                if ctx.should_stop() {
-                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                    return (false, .None)
-                }
-            }
-        }
-
-        if node.has_prefix_items {
-            let pcount = std.num.min<u64>(len, node.prefix_items.len())
-            for i in 0..pcount {
-                let child_path = join_pointer_index(inst_path, i)
-                let (eok, _) = eval_node(v, node.prefix_items[i], elems[i], child_path, mut ctx, false)
-                if !eok {
+            if node.max_items is .Some(max_i) {
+                if len > max_i {
                     ok = false
+                    if is_flag {
+                        ctx.failed = true
+                    } else {
+                        ctx.record_failure(node, inst_path, "maxItems", "array length ${len} exceeds maxItems ${max_i}")
+                    }
                     if ctx.should_stop() {
                         if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                         return (false, .None)
                     }
                 }
             }
-            if need_annots && pcount > 0 {
-                annots.mark_prefix(pcount)
-            }
-            // Draft 2020-12: `items` applies to indices >= prefix_items.len()
-            if node.draft is .Draft202012 {
-                if node.items_schema is .Some(item_nid) {
-                    if len > node.prefix_items.len() {
-                        for i in node.prefix_items.len()..len {
-                            let child_path = join_pointer_index(inst_path, i)
-                            let (eok, _) = eval_node(v, item_nid, elems[i], child_path, mut ctx, false)
-                            if !eok {
-                                ok = false
-                                if ctx.should_stop() {
-                                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                                    return (false, .None)
-                                }
-                            }
-                        }
-                        if need_annots { annots.all_items = true }
-                    }
-                }
-            } else {
-                // Draft 4/6/7/2019-09: `additionalItems` applies to indices >= prefix_items.len()
-                if node.additional_items is .Some(add_nid) {
-                    if len > node.prefix_items.len() {
-                        for i in node.prefix_items.len()..len {
-                            let child_path = join_pointer_index(inst_path, i)
-                            let (eok, _) = eval_node(v, add_nid, elems[i], child_path, mut ctx, false)
-                            if !eok {
-                                ok = false
-                                if ctx.should_stop() {
-                                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                                    return (false, .None)
-                                }
-                            }
-                        }
-                        if need_annots { annots.all_items = true }
-                    }
-                }
-            }
-        } else if node.items_schema is .Some(item_nid) {
-            for i in 0..len {
-                let child_path = join_pointer_index(inst_path, i)
-                let (eok, _) = eval_node(v, item_nid, elems[i], child_path, mut ctx, false)
-                if !eok {
+            if node.min_items is .Some(min_i) {
+                if len < min_i {
                     ok = false
+                    if is_flag {
+                        ctx.failed = true
+                    } else {
+                        ctx.record_failure(node, inst_path, "minItems", "array length ${len} is less than minItems ${min_i}")
+                    }
                     if ctx.should_stop() {
                         if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                         return (false, .None)
                     }
                 }
             }
-            if need_annots { annots.all_items = true }
-        }
-
-        if node.contains is .Some(c_nid) {
-            let matches: u64 = 0
-            for i in 0..len {
-                let child_path = join_pointer_index(inst_path, i)
-                let (mok, _) = eval_subschema_probe(v, c_nid, elems[i], child_path, ctx.dynamic_scope, ctx.depth, false)
-                if mok {
-                    matches += 1
-                    // In Draft 2020-12 (NOT 2019-09), `contains` annotates matching indices for `unevaluatedItems`.
-                    if need_annots && (node.draft is .Draft202012) {
-                        annots.mark_item(i)
-                    }
-                }
-            }
-            let min_c = match node.min_contains { .Some(m) => m, .None => 1u64 }
-            if matches < min_c {
-                ok = false
-                let kw = if node.min_contains.is_some() { "minContains" } else { "contains" }
-                ctx.push_error(make_err(
-                    node,
-                    inst_path,
-                    kw,
-                    "array matched contains schema ${matches} time(s), expected at least ${min_c}",
-                ))
-                if ctx.should_stop() {
-                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                    return (false, .None)
-                }
-            }
-            if node.max_contains is .Some(max_c) {
-                if matches > max_c {
+            if node.unique_items {
+                if !check_unique_items(elems) {
                     ok = false
-                    ctx.push_error(make_err(
-                        node,
-                        inst_path,
-                        "maxContains",
-                        "array matched contains schema ${matches} time(s), expected at most ${max_c}",
-                    ))
+                    if is_flag {
+                        ctx.failed = true
+                    } else {
+                        ctx.record_failure(node, inst_path, "uniqueItems", "array contains duplicate items")
+                    }
                     if ctx.should_stop() {
                         if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                         return (false, .None)
                     }
                 }
             }
-        }
-    }
 
-    // --- 6. Object keywords ---
-    if instance is .Object { keys, values } {
-        let ks: [str] = keys.view_of()
-        let vs: [std.json.Value] = values.view_of()
-        let obj_map = effective_object_map(ks, vs, v.sip_key)
-        let prop_count = obj_map.len()
-
-        if node.max_properties is .Some(max_p) {
-            if prop_count > max_p {
-                ok = false
-                ctx.push_error(make_err(
-                    node,
-                    inst_path,
-                    "maxProperties",
-                    "object has ${prop_count} properties, exceeds maxProperties ${max_p}",
-                ))
-                if ctx.should_stop() {
-                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                    return (false, .None)
-                }
-            }
-        }
-        if node.min_properties is .Some(min_p) {
-            if prop_count < min_p {
-                ok = false
-                ctx.push_error(make_err(
-                    node,
-                    inst_path,
-                    "minProperties",
-                    "object has ${prop_count} properties, less than minProperties ${min_p}",
-                ))
-                if ctx.should_stop() {
-                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                    return (false, .None)
-                }
-            }
-        }
-
-        for i in 0..node.required.len() {
-            let req_key = node.required[i]
-            if !obj_map.contains_str(req_key) {
-                ok = false
-                ctx.push_error(make_err(
-                    node,
-                    inst_path,
-                    "required",
-                    "missing required property '${req_key}'",
-                ))
-                if ctx.should_stop() {
-                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                    return (false, .None)
-                }
-            }
-        }
-
-        for i in 0..node.dependent_required.len() {
-            let dep = node.dependent_required[i]
-            if obj_map.contains_str(dep.key) {
-                for j in 0..dep.required.len() {
-                    let req_k = dep.required[j]
-                    if !obj_map.contains_str(req_k) {
+            if node.has_prefix_items {
+                let pcount = std.num.min<u64>(len, node.prefix_items.len())
+                for i in 0..pcount {
+                    let child_path = if is_flag { "" } else { join_pointer_index(inst_path, i) }
+                    let (eok, _) = eval_node(v, node.prefix_items[i], elems[i], child_path, mut ctx, false)
+                    if !eok {
                         ok = false
-                        ctx.push_error(make_err(
+                        if ctx.should_stop() {
+                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                            return (false, .None)
+                        }
+                    }
+                }
+                if need_annots && pcount > 0u64 {
+                    opt_annots_mark_prefix(mut annots, pcount)
+                }
+                // Draft 2020-12: `items` applies to indices >= prefix_items.len()
+                if node.draft is .Draft202012 {
+                    if node.items_schema is .Some(item_nid) {
+                        if len > node.prefix_items.len() {
+                            for i in node.prefix_items.len()..len {
+                                let child_path = if is_flag { "" } else { join_pointer_index(inst_path, i) }
+                                let (eok, _) = eval_node(v, item_nid, elems[i], child_path, mut ctx, false)
+                                if !eok {
+                                    ok = false
+                                    if ctx.should_stop() {
+                                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                        return (false, .None)
+                                    }
+                                }
+                            }
+                            if need_annots { opt_annots_set_all_items(mut annots) }
+                        }
+                    }
+                } else {
+                    // Draft 4/6/7/2019-09: `additionalItems` applies to indices >= prefix_items.len()
+                    if node.additional_items is .Some(add_nid) {
+                        if len > node.prefix_items.len() {
+                            for i in node.prefix_items.len()..len {
+                                let child_path = if is_flag { "" } else { join_pointer_index(inst_path, i) }
+                                let (eok, _) = eval_node(v, add_nid, elems[i], child_path, mut ctx, false)
+                                if !eok {
+                                    ok = false
+                                    if ctx.should_stop() {
+                                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                        return (false, .None)
+                                    }
+                                }
+                            }
+                            if need_annots { opt_annots_set_all_items(mut annots) }
+                        }
+                    }
+                }
+            } else if node.items_schema is .Some(item_nid) {
+                for i in 0..len {
+                    let child_path = if is_flag { "" } else { join_pointer_index(inst_path, i) }
+                    let (eok, _) = eval_node(v, item_nid, elems[i], child_path, mut ctx, false)
+                    if !eok {
+                        ok = false
+                        if ctx.should_stop() {
+                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                            return (false, .None)
+                        }
+                    }
+                }
+                if need_annots { opt_annots_set_all_items(mut annots) }
+            }
+
+            if node.contains is .Some(c_nid) {
+                let matches: u64 = 0u64
+                for i in 0..len {
+                    let (mok, _) = eval_subschema_probe(v, c_nid, elems[i], mut ctx.dynamic_scope, ctx.depth, false)
+                    if mok {
+                        matches += 1u64
+                        // In Draft 2020-12 (NOT 2019-09), `contains` annotates matching indices for `unevaluatedItems`.
+                        if need_annots && (node.draft is .Draft202012) {
+                            opt_annots_mark_item(mut annots, i)
+                        }
+                    }
+                }
+                let min_c = match node.min_contains { .Some(m) => m, .None => 1u64 }
+                if matches < min_c {
+                    ok = false
+                    if is_flag {
+                        ctx.failed = true
+                    } else {
+                        let kw = if node.min_contains.is_some() { "minContains" } else { "contains" }
+                        ctx.record_failure(
                             node,
                             inst_path,
-                            dep.keyword_name,
-                            "property '${dep.key}' requires property '${req_k}'",
-                        ))
+                            kw,
+                            "array matched contains schema ${matches} time(s), expected at least ${min_c}",
+                        )
+                    }
+                    if ctx.should_stop() {
+                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                        return (false, .None)
+                    }
+                }
+                if node.max_contains is .Some(max_c) {
+                    if matches > max_c {
+                        ok = false
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            ctx.record_failure(
+                                node,
+                                inst_path,
+                                "maxContains",
+                                "array matched contains schema ${matches} time(s), expected at most ${max_c}",
+                            )
+                        }
                         if ctx.should_stop() {
                             if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                             return (false, .None)
@@ -853,41 +1537,101 @@ priv fn eval_object_node(
                 }
             }
         }
+    }
 
-        let obj_keys = obj_map.keys_view()
-        let obj_idxs = obj_map.values_view()
+    // --- 6. Object keywords ---
+    if (flags & KW_OBJECT) != 0u16 {
+        if instance is .Object { keys, values } {
+            let ks: [str] = keys.view_of()
+            let vs: [std.json.Value] = values.view_of()
+            let n = std.num.min<u64>(ks.len, vs.len)
 
-        // propertyNames
-        if node.property_names is .Some(pn_nid) {
-            for i in 0..obj_keys.len {
-                let key_val: std.json.Value = .Str { value: obj_keys[i].clone() }
-                let (pok, _) = eval_node(v, pn_nid, key_val, inst_path, mut ctx, false)
-                if !pok {
-                    ok = false
-                    if ctx.should_stop() {
-                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                        return (false, .None)
+            if n <= 32u64 {
+                if node.max_properties.is_some() || node.min_properties.is_some() {
+                    let prop_count = obj_distinct_count_linear(ks, n)
+                    if node.max_properties is .Some(max_p) && prop_count > max_p {
+                        ok = false
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            ctx.record_failure(
+                                node,
+                                inst_path,
+                                "maxProperties",
+                                "object has ${prop_count} properties, exceeds maxProperties ${max_p}",
+                            )
+                        }
+                        if ctx.should_stop() {
+                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                            return (false, .None)
+                        }
+                    }
+                    if node.min_properties is .Some(min_p) && prop_count < min_p {
+                        ok = false
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            ctx.record_failure(
+                                node,
+                                inst_path,
+                                "minProperties",
+                                "object has ${prop_count} properties, less than minProperties ${min_p}",
+                            )
+                        }
+                        if ctx.should_stop() {
+                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                            return (false, .None)
+                        }
                     }
                 }
-            }
-        }
 
-        // properties, patternProperties, additionalProperties
-        let has_props = !node.properties.is_empty()
-        let has_pprops = !node.pattern_properties.is_empty()
-        let has_add = node.additional_properties.is_some()
-        if has_props || has_pprops || has_add {
-            for i in 0..obj_keys.len {
-                let k = obj_keys[i]
-                let val_idx = obj_idxs[i]
-                let child_path = join_pointer(inst_path, k)
-                let matched_here = false
+                for i in 0..node.required.len() {
+                    let req_key = node.required[i]
+                    if !obj_has_key_linear(ks, n, req_key) {
+                        ok = false
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            ctx.record_failure(node, inst_path, "required", "missing required property '${req_key}'")
+                        }
+                        if ctx.should_stop() {
+                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                            return (false, .None)
+                        }
+                    }
+                }
 
-                if has_props {
-                    if node.properties.get_view_str(k) is .Some(prop_nid) {
-                        matched_here = true
-                        if need_annots { annots.mark_prop(k) }
-                        let (pok, _) = eval_node(v, prop_nid, vs[val_idx], child_path, mut ctx, false)
+                for i in 0..node.dependent_required.len() {
+                    let dep = node.dependent_required[i]
+                    if obj_has_key_linear(ks, n, dep.key) {
+                        for j in 0..dep.required.len() {
+                            let req_k = dep.required[j]
+                            if !obj_has_key_linear(ks, n, req_k) {
+                                ok = false
+                                if is_flag {
+                                    ctx.failed = true
+                                } else {
+                                    ctx.record_failure(
+                                        node,
+                                        inst_path,
+                                        dep.keyword_name,
+                                        "property '${dep.key}' requires property '${req_k}'",
+                                    )
+                                }
+                                if ctx.should_stop() {
+                                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                    return (false, .None)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if node.property_names is .Some(pn_nid) {
+                    for i in 0..n {
+                        if !is_last_key_at(ks, i, n) { continue }
+                        let key_val: std.json.Value = .Str { value: ks[i].clone() }
+                        let (pok, _) = eval_node(v, pn_nid, key_val, inst_path, mut ctx, false)
                         if !pok {
                             ok = false
                             if ctx.should_stop() {
@@ -898,15 +1642,152 @@ priv fn eval_object_node(
                     }
                 }
 
-                if has_pprops {
-                    for p in 0..node.pattern_properties.len() {
-                        let entry = node.pattern_properties[p]
-                        if entry.regex.is_match(k) {
-                            matched_here = true
-                            if need_annots { annots.mark_prop(k) }
-                            let (pok, _) = eval_node(v, entry.schema_node, vs[val_idx], child_path, mut ctx, false)
-                            if !pok {
+                let has_props = !node.properties.is_empty()
+                let has_pprops = !node.pattern_properties.is_empty()
+                let has_add = node.additional_properties.is_some()
+                if has_props || has_pprops || has_add {
+                    for i in 0..n {
+                        if !is_last_key_at(ks, i, n) { continue }
+                        let k = ks[i]
+                        let child_path = if is_flag { "" } else { join_pointer(inst_path, k) }
+                        let matched_here = false
+
+                        if has_props {
+                            if lookup_schema_property(node.properties, k) is .Some(prop_nid) {
+                                matched_here = true
+                                if need_annots { opt_annots_mark_prop(mut annots, k) }
+                                let (pok, _) = eval_node(v, prop_nid, vs[i], child_path, mut ctx, false)
+                                if !pok {
+                                    ok = false
+                                    if ctx.should_stop() {
+                                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                        return (false, .None)
+                                    }
+                                }
+                            }
+                        }
+
+                        if has_pprops {
+                            for p in 0..node.pattern_properties.len() {
+                                let entry = node.pattern_properties[p]
+                                if entry.regex.is_match(k) {
+                                    matched_here = true
+                                    if need_annots { opt_annots_mark_prop(mut annots, k) }
+                                    let (pok, _) = eval_node(v, entry.schema_node, vs[i], child_path, mut ctx, false)
+                                    if !pok {
+                                        ok = false
+                                        if ctx.should_stop() {
+                                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                            return (false, .None)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !matched_here {
+                            if node.additional_properties is .Some(add_nid) {
+                                if need_annots { opt_annots_mark_prop(mut annots, k) }
+                                let (aok, _) = eval_node(v, add_nid, vs[i], child_path, mut ctx, false)
+                                if !aok {
+                                    ok = false
+                                    if ctx.should_stop() {
+                                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                        return (false, .None)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for i in 0..node.dependent_schemas.len() {
+                    let dep = node.dependent_schemas[i]
+                    if obj_has_key_linear(ks, n, dep.key) {
+                        let (dok, dann) = eval_node(v, dep.schema_node, instance, inst_path, mut ctx, need_annots)
+                        if !dok {
+                            ok = false
+                            if ctx.should_stop() {
+                                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                return (false, .None)
+                            }
+                        } else if need_annots {
+                            opt_annots_merge(mut annots, dann)
+                        }
+                    }
+                }
+            } else {
+                let obj_map = effective_object_map(ks, vs, v.sip_key)
+                let prop_count = obj_map.len()
+
+                if node.max_properties is .Some(max_p) && prop_count > max_p {
+                    ok = false
+                    if is_flag {
+                        ctx.failed = true
+                    } else {
+                        ctx.record_failure(
+                            node,
+                            inst_path,
+                            "maxProperties",
+                            "object has ${prop_count} properties, exceeds maxProperties ${max_p}",
+                        )
+                    }
+                    if ctx.should_stop() {
+                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                        return (false, .None)
+                    }
+                }
+                if node.min_properties is .Some(min_p) && prop_count < min_p {
+                    ok = false
+                    if is_flag {
+                        ctx.failed = true
+                    } else {
+                        ctx.record_failure(
+                            node,
+                            inst_path,
+                            "minProperties",
+                            "object has ${prop_count} properties, less than minProperties ${min_p}",
+                        )
+                    }
+                    if ctx.should_stop() {
+                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                        return (false, .None)
+                    }
+                }
+
+                for i in 0..node.required.len() {
+                    let req_key = node.required[i]
+                    if !obj_map.contains_str(req_key) {
+                        ok = false
+                        if is_flag {
+                            ctx.failed = true
+                        } else {
+                            ctx.record_failure(node, inst_path, "required", "missing required property '${req_key}'")
+                        }
+                        if ctx.should_stop() {
+                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                            return (false, .None)
+                        }
+                    }
+                }
+
+                for i in 0..node.dependent_required.len() {
+                    let dep = node.dependent_required[i]
+                    if obj_map.contains_str(dep.key) {
+                        for j in 0..dep.required.len() {
+                            let req_k = dep.required[j]
+                            if !obj_map.contains_str(req_k) {
                                 ok = false
+                                if is_flag {
+                                    ctx.failed = true
+                                } else {
+                                    ctx.record_failure(
+                                        node,
+                                        inst_path,
+                                        dep.keyword_name,
+                                        "property '${dep.key}' requires property '${req_k}'",
+                                    )
+                                }
                                 if ctx.should_stop() {
                                     if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
                                     return (false, .None)
@@ -916,11 +1797,14 @@ priv fn eval_object_node(
                     }
                 }
 
-                if !matched_here {
-                    if node.additional_properties is .Some(add_nid) {
-                        if need_annots { annots.mark_prop(k) }
-                        let (aok, _) = eval_node(v, add_nid, vs[val_idx], child_path, mut ctx, false)
-                        if !aok {
+                let obj_keys = obj_map.keys_view()
+                let obj_idxs = obj_map.values_view()
+
+                if node.property_names is .Some(pn_nid) {
+                    for i in 0..obj_keys.len {
+                        let key_val: std.json.Value = .Str { value: obj_keys[i].clone() }
+                        let (pok, _) = eval_node(v, pn_nid, key_val, inst_path, mut ctx, false)
+                        if !pok {
                             ok = false
                             if ctx.should_stop() {
                                 if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
@@ -929,239 +1813,326 @@ priv fn eval_object_node(
                         }
                     }
                 }
-            }
-        }
 
-        // dependentSchemas / schema dependencies
-        for i in 0..node.dependent_schemas.len() {
-            let dep = node.dependent_schemas[i]
-            if obj_map.contains_str(dep.key) {
-                let (dok, dann) = eval_node(v, dep.schema_node, instance, inst_path, mut ctx, need_annots)
-                if !dok {
-                    ok = false
-                    if ctx.should_stop() {
-                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                        return (false, .None)
+                let has_props = !node.properties.is_empty()
+                let has_pprops = !node.pattern_properties.is_empty()
+                let has_add = node.additional_properties.is_some()
+                if has_props || has_pprops || has_add {
+                    for i in 0..obj_keys.len {
+                        let k = obj_keys[i]
+                        let val_idx = obj_idxs[i]
+                        let child_path = if is_flag { "" } else { join_pointer(inst_path, k) }
+                        let matched_here = false
+
+                        if has_props {
+                            if lookup_schema_property(node.properties, k) is .Some(prop_nid) {
+                                matched_here = true
+                                if need_annots { opt_annots_mark_prop(mut annots, k) }
+                                let (pok, _) = eval_node(v, prop_nid, vs[val_idx], child_path, mut ctx, false)
+                                if !pok {
+                                    ok = false
+                                    if ctx.should_stop() {
+                                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                        return (false, .None)
+                                    }
+                                }
+                            }
+                        }
+
+                        if has_pprops {
+                            for p in 0..node.pattern_properties.len() {
+                                let entry = node.pattern_properties[p]
+                                if entry.regex.is_match(k) {
+                                    matched_here = true
+                                    if need_annots { opt_annots_mark_prop(mut annots, k) }
+                                    let (pok, _) = eval_node(v, entry.schema_node, vs[val_idx], child_path, mut ctx, false)
+                                    if !pok {
+                                        ok = false
+                                        if ctx.should_stop() {
+                                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                            return (false, .None)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !matched_here {
+                            if node.additional_properties is .Some(add_nid) {
+                                if need_annots { opt_annots_mark_prop(mut annots, k) }
+                                let (aok, _) = eval_node(v, add_nid, vs[val_idx], child_path, mut ctx, false)
+                                if !aok {
+                                    ok = false
+                                    if ctx.should_stop() {
+                                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                        return (false, .None)
+                                    }
+                                }
+                            }
+                        }
                     }
-                } else if need_annots {
-                    if dann is .Some(a) { annots.merge_from(a) }
+                }
+
+                for i in 0..node.dependent_schemas.len() {
+                    let dep = node.dependent_schemas[i]
+                    if obj_map.contains_str(dep.key) {
+                        let (dok, dann) = eval_node(v, dep.schema_node, instance, inst_path, mut ctx, need_annots)
+                        if !dok {
+                            ok = false
+                            if ctx.should_stop() {
+                                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                return (false, .None)
+                            }
+                        } else if need_annots {
+                            opt_annots_merge(mut annots, dann)
+                        }
+                    }
                 }
             }
         }
     }
 
     // --- 7. Combinators: allOf, anyOf, oneOf, not, if/then/else ---
-    for i in 0..node.all_of.len() {
-        let (sub_ok, sub_ann) = eval_node(v, node.all_of[i], instance, inst_path, mut ctx, need_annots)
-        if !sub_ok {
-            ok = false
-            if ctx.should_stop() {
-                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                return (false, .None)
+    if (flags & KW_COMBINATORS) != 0u16 {
+        for i in 0..node.all_of.len() {
+            let (sub_ok, sub_ann) = eval_node(v, node.all_of[i], instance, inst_path, mut ctx, need_annots)
+            if !sub_ok {
+                ok = false
+                if ctx.should_stop() {
+                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                    return (false, .None)
+                }
+            } else if need_annots {
+                opt_annots_merge(mut annots, sub_ann)
             }
-        } else if need_annots {
-            if sub_ann is .Some(a) { annots.merge_from(a) }
         }
-    }
 
-    if !node.any_of.is_empty() {
-        let any_passed = false
-        for i in 0..node.any_of.len() {
-            let (sub_ok, sub_ann) = eval_subschema_probe(
-                v,
-                node.any_of[i],
-                instance,
-                inst_path,
-                ctx.dynamic_scope,
-                ctx.depth,
-                need_annots,
-            )
-            if sub_ok {
-                any_passed = true
-                if need_annots {
-                    if sub_ann is .Some(a) { annots.merge_from(a) }
+        if !node.any_of.is_empty() {
+            let any_passed = false
+            for i in 0..node.any_of.len() {
+                let (sub_ok, sub_ann) = eval_subschema_probe(
+                    v,
+                    node.any_of[i],
+                    instance,
+                    mut ctx.dynamic_scope,
+                    ctx.depth,
+                    need_annots,
+                )
+                if sub_ok {
+                    any_passed = true
+                    if need_annots {
+                        opt_annots_merge(mut annots, sub_ann)
+                    } else {
+                        break
+                    }
+                }
+            }
+            if !any_passed {
+                ok = false
+                if is_flag {
+                    ctx.failed = true
                 } else {
-                    break
+                    ctx.record_failure(node, inst_path, "anyOf", "value did not match any schema in anyOf")
+                }
+                if ctx.should_stop() {
+                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                    return (false, .None)
                 }
             }
         }
-        if !any_passed {
-            ok = false
-            ctx.push_error(make_err(
-                node,
-                inst_path,
-                "anyOf",
-                "value did not match any schema in anyOf",
-            ))
-            if ctx.should_stop() {
-                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                return (false, .None)
+
+        if !node.one_of.is_empty() {
+            let matched_count: u64 = 0u64
+            let one_ann: Option<EvalAnnotations> = .None
+            for i in 0..node.one_of.len() {
+                let (sub_ok, sub_ann) = eval_subschema_probe(
+                    v,
+                    node.one_of[i],
+                    instance,
+                    mut ctx.dynamic_scope,
+                    ctx.depth,
+                    need_annots,
+                )
+                if sub_ok {
+                    matched_count += 1u64
+                    if need_annots && matched_count == 1u64 {
+                        one_ann = move sub_ann
+                    }
+                    if matched_count > 1u64 && !need_annots {
+                        break
+                    }
+                }
+            }
+            if matched_count != 1u64 {
+                ok = false
+                if is_flag {
+                    ctx.failed = true
+                } else {
+                    let msg = if matched_count == 0u64 {
+                        "value did not match any schema in oneOf"
+                    } else {
+                        "value matched ${matched_count} schemas in oneOf, expected exactly 1"
+                    }
+                    ctx.record_failure(node, inst_path, "oneOf", msg)
+                }
+                if ctx.should_stop() {
+                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                    return (false, .None)
+                }
+            } else if need_annots {
+                opt_annots_merge(mut annots, one_ann)
             }
         }
-    }
 
-    if !node.one_of.is_empty() {
-        let matched_count: u64 = 0
-        let one_ann = empty_annotations(v.sip_key)
-        for i in 0..node.one_of.len() {
-            let (sub_ok, sub_ann) = eval_subschema_probe(
+        if node.not_schema is .Some(not_nid) {
+            let (not_ok, _) = eval_subschema_probe(
                 v,
-                node.one_of[i],
+                not_nid,
                 instance,
-                inst_path,
-                ctx.dynamic_scope,
+                mut ctx.dynamic_scope,
+                ctx.depth,
+                false,
+            )
+            if not_ok {
+                ok = false
+                if is_flag {
+                    ctx.failed = true
+                } else {
+                    ctx.record_failure(node, inst_path, "not", "value matched disallowed schema in 'not'")
+                }
+                if ctx.should_stop() {
+                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                    return (false, .None)
+                }
+            }
+        }
+
+        if node.if_schema is .Some(if_nid) {
+            let (if_ok, if_ann) = eval_subschema_probe(
+                v,
+                if_nid,
+                instance,
+                mut ctx.dynamic_scope,
                 ctx.depth,
                 need_annots,
             )
-            if sub_ok {
-                matched_count += 1
-                if need_annots && matched_count == 1 {
-                    if sub_ann is .Some(a) { one_ann.merge_from(a) }
+            if if_ok {
+                if need_annots {
+                    opt_annots_merge(mut annots, if_ann)
                 }
-                if matched_count > 1 && !need_annots {
-                    break
+                if node.then_schema is .Some(then_nid) {
+                    let (tok, tann) = eval_node(v, then_nid, instance, inst_path, mut ctx, need_annots)
+                    if !tok {
+                        ok = false
+                        if ctx.should_stop() {
+                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                            return (false, .None)
+                        }
+                    } else if need_annots {
+                        opt_annots_merge(mut annots, tann)
+                    }
                 }
-            }
-        }
-        if matched_count != 1 {
-            ok = false
-            let msg = if matched_count == 0 {
-                "value did not match any schema in oneOf"
             } else {
-                "value matched ${matched_count} schemas in oneOf, expected exactly 1"
-            }
-            ctx.push_error(make_err(
-                node,
-                inst_path,
-                "oneOf",
-                msg,
-            ))
-            if ctx.should_stop() {
-                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                return (false, .None)
-            }
-        } else if need_annots {
-            annots.merge_from(one_ann)
-        }
-    }
-
-    if node.not_schema is .Some(not_nid) {
-        let (not_ok, _) = eval_subschema_probe(
-            v,
-            not_nid,
-            instance,
-            inst_path,
-            ctx.dynamic_scope,
-            ctx.depth,
-            false,
-        )
-        if not_ok {
-            ok = false
-            ctx.push_error(make_err(
-                node,
-                inst_path,
-                "not",
-                "value matched disallowed schema in 'not'",
-            ))
-            if ctx.should_stop() {
-                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                return (false, .None)
-            }
-        }
-    }
-
-    if node.if_schema is .Some(if_nid) {
-        let (if_ok, if_ann) = eval_subschema_probe(
-            v,
-            if_nid,
-            instance,
-            inst_path,
-            ctx.dynamic_scope,
-            ctx.depth,
-            need_annots,
-        )
-        if if_ok {
-            if need_annots {
-                if if_ann is .Some(a) { annots.merge_from(a) }
-            }
-            if node.then_schema is .Some(then_nid) {
-                let (tok, tann) = eval_node(v, then_nid, instance, inst_path, mut ctx, need_annots)
-                if !tok {
-                    ok = false
-                    if ctx.should_stop() {
-                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                        return (false, .None)
+                if node.else_schema is .Some(else_nid) {
+                    let (eok, eann) = eval_node(v, else_nid, instance, inst_path, mut ctx, need_annots)
+                    if !eok {
+                        ok = false
+                        if ctx.should_stop() {
+                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                            return (false, .None)
+                        }
+                    } else if need_annots {
+                        opt_annots_merge(mut annots, eann)
                     }
-                } else if need_annots {
-                    if tann is .Some(a) { annots.merge_from(a) }
-                }
-            }
-        } else {
-            if node.else_schema is .Some(else_nid) {
-                let (eok, eann) = eval_node(v, else_nid, instance, inst_path, mut ctx, need_annots)
-                if !eok {
-                    ok = false
-                    if ctx.should_stop() {
-                        if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                        return (false, .None)
-                    }
-                } else if need_annots {
-                    if eann is .Some(a) { annots.merge_from(a) }
                 }
             }
         }
     }
 
     // --- 8. Unevaluated keywords (MUST run after all adjacent applicators & refs!) ---
-    if node.unevaluated_properties is .Some(up_nid) {
-        if instance is .Object { keys, values } {
-            let ks: [str] = keys.view_of()
-            let vs: [std.json.Value] = values.view_of()
-            let obj_map = effective_object_map(ks, vs, v.sip_key)
-            let obj_keys = obj_map.keys_view()
-            let obj_idxs = obj_map.values_view()
-            let up_all_ok = true
-            for i in 0..obj_keys.len {
-                let k = obj_keys[i]
-                if !annots.has_prop(k) {
-                    let child_path = join_pointer(inst_path, k)
-                    let (uok, _) = eval_node(v, up_nid, vs[obj_idxs[i]], child_path, mut ctx, false)
-                    if !uok {
-                        ok = false
-                        up_all_ok = false
-                        if ctx.should_stop() {
-                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                            return (false, .None)
+    if (flags & KW_UNEVALUATED) != 0u16 {
+        if node.unevaluated_properties is .Some(up_nid) {
+            if instance is .Object { keys, values } {
+                let ks: [str] = keys.view_of()
+                let vs: [std.json.Value] = values.view_of()
+                let n = std.num.min<u64>(ks.len, vs.len)
+                let up_all_ok = true
+                if n <= 32u64 {
+                    for i in 0..n {
+                        if !is_last_key_at(ks, i, n) { continue }
+                        let k = ks[i]
+                        let evaluated = match annots {
+                            .Some(a) => a.has_prop(k),
+                            .None => false,
+                        }
+                        if !evaluated {
+                            let child_path = if is_flag { "" } else { join_pointer(inst_path, k) }
+                            let (uok, _) = eval_node(v, up_nid, vs[i], child_path, mut ctx, false)
+                            if !uok {
+                                ok = false
+                                up_all_ok = false
+                                if ctx.should_stop() {
+                                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                    return (false, .None)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let obj_map = effective_object_map(ks, vs, v.sip_key)
+                    let obj_keys = obj_map.keys_view()
+                    let obj_idxs = obj_map.values_view()
+                    for i in 0..obj_keys.len {
+                        let k = obj_keys[i]
+                        let evaluated = match annots {
+                            .Some(a) => a.has_prop(k),
+                            .None => false,
+                        }
+                        if !evaluated {
+                            let child_path = if is_flag { "" } else { join_pointer(inst_path, k) }
+                            let (uok, _) = eval_node(v, up_nid, vs[obj_idxs[i]], child_path, mut ctx, false)
+                            if !uok {
+                                ok = false
+                                up_all_ok = false
+                                if ctx.should_stop() {
+                                    if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                    return (false, .None)
+                                }
+                            }
                         }
                     }
                 }
-            }
-            if up_all_ok && need_annots {
-                annots.all_props = true
+                if up_all_ok && need_annots {
+                    opt_annots_set_all_props(mut annots)
+                }
             }
         }
-    }
 
-    if node.unevaluated_items is .Some(ui_nid) {
-        if instance is .List { items } {
-            let elems: [std.json.Value] = items.view_of()
-            let ui_all_ok = true
-            for i in 0..elems.len {
-                if !annots.has_item(i) {
-                    let child_path = join_pointer_index(inst_path, i)
-                    let (uok, _) = eval_node(v, ui_nid, elems[i], child_path, mut ctx, false)
-                    if !uok {
-                        ok = false
-                        ui_all_ok = false
-                        if ctx.should_stop() {
-                            if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
-                            return (false, .None)
+        if node.unevaluated_items is .Some(ui_nid) {
+            if instance is .List { items } {
+                let elems: [std.json.Value] = items.view_of()
+                let ui_all_ok = true
+                for i in 0..elems.len {
+                    let evaluated = match annots {
+                        .Some(a) => a.has_item(i),
+                        .None => false,
+                    }
+                    if !evaluated {
+                        let child_path = if is_flag { "" } else { join_pointer_index(inst_path, i) }
+                        let (uok, _) = eval_node(v, ui_nid, elems[i], child_path, mut ctx, false)
+                        if !uok {
+                            ok = false
+                            ui_all_ok = false
+                            if ctx.should_stop() {
+                                if pushed_scope { let _ = try { ctx.dynamic_scope.pop()? } catch { NotFound {} => 0u64 } }
+                                return (false, .None)
+                            }
                         }
                     }
                 }
-            }
-            if ui_all_ok && need_annots {
-                annots.all_items = true
+                if ui_all_ok && need_annots {
+                    opt_annots_set_all_items(mut annots)
+                }
             }
         }
     }
@@ -1171,7 +2142,7 @@ priv fn eval_object_node(
     }
 
     if ok && parent_collect_annots {
-        (true, .Some(move annots))
+        (true, move annots)
     } else {
         (ok, .None)
     }
@@ -1179,11 +2150,16 @@ priv fn eval_object_node(
 
 /// Returns `true` if `instance` is valid against `v`, short-circuiting on the first violation.
 pub fn Validator.is_valid(v: Validator, instance: std.json.Value) -> bool {
+    if !v.needs_annotations {
+        let scope: Vec<u64> = Vec.new<u64>()
+        return eval_node_fast(v, v.root, instance, mut scope, 0u64)
+    }
     let ctx = EvalCtx {
         mode: .Flag,
+        failed: false,
         errors: Vec.new<ValidationError>(),
         dynamic_scope: Vec.new<u64>(),
-        depth: 0,
+        depth: 0u64,
     }
     let (ok, _) = eval_node(v, v.root, instance, "", mut ctx, false)
     ok
@@ -1193,9 +2169,10 @@ pub fn Validator.is_valid(v: Validator, instance: std.json.Value) -> bool {
 pub fn Validator.validate(v: Validator, instance: std.json.Value) fails { ValidationError } {
     let ctx = EvalCtx {
         mode: .FirstError,
+        failed: false,
         errors: Vec.new<ValidationError>(),
         dynamic_scope: Vec.new<u64>(),
-        depth: 0,
+        depth: 0u64,
     }
     let (ok, _) = eval_node(v, v.root, instance, "", mut ctx, false)
     if !ok {
@@ -1215,9 +2192,10 @@ pub fn Validator.validate(v: Validator, instance: std.json.Value) fails { Valida
 pub fn Validator.iter_errors(v: Validator, instance: std.json.Value) -> Vec<ValidationError> {
     let ctx = EvalCtx {
         mode: .AllErrors,
+        failed: false,
         errors: Vec.new<ValidationError>(),
         dynamic_scope: Vec.new<u64>(),
-        depth: 0,
+        depth: 0u64,
     }
     let (_, _) = eval_node(v, v.root, instance, "", mut ctx, false)
     move ctx.errors

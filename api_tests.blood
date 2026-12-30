@@ -221,3 +221,271 @@ test "api top-level convenience functions and ValidationError.format_text" {
     let txt = errs[0].format_text()
     assert txt.contains("minimum")
 }
+
+/// Asserts strict 3-way equivalence between `is_valid(val)`, `validate(val)`, and `iter_errors(val).is_empty()`.
+priv fn assert_equiv(v: Validator, json_text: str, expected: bool) {
+    let val = try { std.json.Value.parse(json_text)? } catch {
+        std.json.Bad { .. } => {
+            assert false
+            .Null
+        },
+    }
+    let fast_ok = v.is_valid(val)
+    let validate_ok: bool = try {
+        v.validate(val)?
+        true
+    } catch {
+        ValidationError { .. } => false,
+    }
+    let errs = v.iter_errors(val)
+    let iter_ok = errs.is_empty()
+    assert fast_ok == expected
+    assert validate_ok == expected
+    assert iter_ok == expected
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_zero_alloc_formats_check() -> bool {
+    is_valid_uuid("550e8400-e29b-41d4-a716-446655440000")
+        && !is_valid_uuid("550e8400-e29b-41d4-a716-44665544zzzz")
+        && is_valid_ipv4("192.168.10.254")
+        && !is_valid_ipv4("256.10.20.30")
+        && is_valid_email("buyer42@example.com")
+        && !is_valid_email("not-an-email")
+        && is_valid_date_time("2026-03-15T14:30:45-03:00")
+        && !is_valid_date_time("2026-02-30T10:15:00Z")
+        && is_valid_uri("https://example.com/a/b?x=1#top")
+        && !is_valid_uri("not a uri")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_zero_alloc_is_valid_check(v: Validator, doc: std.json.Value) -> bool {
+    v.is_valid(doc)
+}
+
+test "api fast-path equivalence: unevaluatedProperties and unevaluatedItems" {
+    let up_schema = std.json.Value.parse(r###"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "allOf": [
+            {"properties": {"a": {"type": "integer"}}},
+            {"anyOf": [
+                {"required": ["b"], "properties": {"b": {"type": "string"}}},
+                {"required": ["c"], "properties": {"c": {"type": "boolean"}}}
+            ]}
+        ],
+        "unevaluatedProperties": false
+    }"###)?
+    let v_up = options().with_draft(.Draft202012).build(up_schema)?
+    assert v_up.needs_annotations
+    assert_equiv(v_up, r###"{"a": 1, "b": "ok"}"###, true)
+    assert_equiv(v_up, r###"{"a": 1, "c": true}"###, true)
+    assert_equiv(v_up, r###"{"a": 1, "b": "ok", "c": true}"###, true)
+    assert_equiv(v_up, r###"{"a": 1, "b": "ok", "extra": 9}"###, false)
+    assert_equiv(v_up, r###"{"a": 1}"###, false)
+
+    let ui_schema = std.json.Value.parse(r###"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "array",
+        "prefixItems": [{"type": "string"}, {"type": "integer"}],
+        "contains": {"const": "special"},
+        "unevaluatedItems": false
+    }"###)?
+    let v_ui = options().with_draft(.Draft202012).build(ui_schema)?
+    assert v_ui.needs_annotations
+    assert_equiv(v_ui, r###"["special", 2]"###, true)
+    assert_equiv(v_ui, r###"["head", 2, "special"]"###, true)
+    assert_equiv(v_ui, r###"["head", 2, "special", "rogue"]"###, false)
+    assert_equiv(v_ui, r###"["head", 2]"###, false)
+}
+
+test "api fast-path equivalence: $dynamicRef and $recursiveRef" {
+    let dyn_schema = std.json.Value.parse(r###"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.test/tree-ext",
+        "$dynamicAnchor": "node",
+        "type": "object",
+        "properties": {
+            "data": {"type": "string"},
+            "children": {"type": "array", "items": {"$dynamicRef": "#node"}}
+        },
+        "required": ["data"],
+        "$defs": {
+            "base": {
+                "$id": "https://example.test/tree-base",
+                "$dynamicAnchor": "node",
+                "type": "object",
+                "properties": {
+                    "data": true,
+                    "children": {"type": "array", "items": {"$dynamicRef": "#node"}}
+                }
+            }
+        }
+    }"###)?
+    let v_dyn = options().with_draft(.Draft202012).build(dyn_schema)?
+    assert !v_dyn.needs_annotations
+    assert_equiv(v_dyn, r###"{"data": "root", "children": [{"data": "leaf"}]}"###, true)
+    assert_equiv(v_dyn, r###"{"data": "root", "children": [{"data": 123}]}"###, false)
+    assert_equiv(v_dyn, r###"{"data": "root", "children": [{}]}"###, false)
+
+    let rec_schema = std.json.Value.parse(r###"{
+        "$schema": "https://json-schema.org/draft/2019-09/schema",
+        "$id": "https://example.test/rec-ext",
+        "$recursiveAnchor": true,
+        "$ref": "https://example.test/rec-base",
+        "unevaluatedProperties": false
+    }"###)?
+    let rec_base = std.json.Value.parse(r###"{
+        "$schema": "https://json-schema.org/draft/2019-09/schema",
+        "$id": "https://example.test/rec-base",
+        "$recursiveAnchor": true,
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "child": {"$recursiveRef": "#"}
+        }
+    }"###)?
+    let v_rec = options()
+        .with_draft(.Draft201909)
+        .with_resource("https://example.test/rec-base", move rec_base)
+        .build(rec_schema)?
+    assert v_rec.needs_annotations
+    assert_equiv(v_rec, r###"{"name": "a", "child": {"name": "b"}}"###, true)
+    assert_equiv(v_rec, r###"{"name": "a", "child": {"name": "b", "rogue": 1}}"###, false)
+}
+
+test "api fast-path equivalence: combinators, formats, uniqueItems, and regex" {
+    let schema = std.json.Value.parse(r###"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "at", "email", "ip", "tags", "payment", "total"],
+        "properties": {
+            "id": {"type": "string", "format": "uuid"},
+            "at": {"type": "string", "format": "date-time"},
+            "email": {"type": "string", "format": "email"},
+            "ip": {"type": "string", "format": "ipv4"},
+            "tags": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "uniqueItems": true,
+                "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,15}$"}
+            },
+            "payment": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["method", "last4"],
+                        "properties": {
+                            "method": {"const": "card"},
+                            "last4": {"type": "string", "pattern": "^[0-9]{4}$"}
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["method", "pix_key"],
+                        "properties": {
+                            "method": {"const": "pix"},
+                            "pix_key": {"type": "string", "minLength": 6, "maxLength": 64}
+                        }
+                    }
+                ]
+            },
+            "total": {"type": "integer", "minimum": 100, "maximum": 50000000},
+            "priority": {"type": "string", "enum": ["low", "normal", "urgent"]}
+        },
+        "allOf": [
+            {
+                "anyOf": [
+                    {"required": ["priority"], "properties": {"priority": {"const": "urgent"}, "total": {"minimum": 5000}}},
+                    {"required": ["priority"], "properties": {"priority": {"enum": ["low", "normal"]}}},
+                    {"not": {"required": ["priority"]}}
+                ]
+            }
+        ]
+    }"###)?
+    let v = options().with_draft(.Draft202012).should_validate_formats(true).build(schema)?
+    assert !v.needs_annotations
+
+    assert_equiv(
+        v,
+        r###"{"id":"550e8400-e29b-41d4-a716-446655440000","at":"2026-03-15T14:30:45-03:00","email":"ok@example.com","ip":"10.0.0.1","tags":["vip","express"],"payment":{"method":"card","last4":"4242"},"total":5000,"priority":"urgent"}"###,
+        true,
+    )
+    // Invalid uuid
+    assert_equiv(
+        v,
+        r###"{"id":"550e8400-e29b-41d4-a716-44665544zzzz","at":"2026-03-15T14:30:45Z","email":"ok@example.com","ip":"10.0.0.1","tags":["vip"],"payment":{"method":"pix","pix_key":"pix-001"},"total":500}"###,
+        false,
+    )
+    // Invalid calendar date in date-time
+    assert_equiv(
+        v,
+        r###"{"id":"550e8400-e29b-41d4-a716-446655440000","at":"2026-02-30T10:15:00Z","email":"ok@example.com","ip":"10.0.0.1","tags":["vip"],"payment":{"method":"pix","pix_key":"pix-001"},"total":500}"###,
+        false,
+    )
+    // Duplicate uniqueItems
+    assert_equiv(
+        v,
+        r###"{"id":"550e8400-e29b-41d4-a716-446655440000","at":"2026-03-15T14:30:45Z","email":"ok@example.com","ip":"10.0.0.1","tags":["vip","vip"],"payment":{"method":"pix","pix_key":"pix-001"},"total":500}"###,
+        false,
+    )
+    // Fails oneOf
+    assert_equiv(
+        v,
+        r###"{"id":"550e8400-e29b-41d4-a716-446655440000","at":"2026-03-15T14:30:45Z","email":"ok@example.com","ip":"10.0.0.1","tags":["vip"],"payment":{"method":"wire","iban":"BR123"},"total":500}"###,
+        false,
+    )
+    // Fails allOf/anyOf (urgent requires total >= 5000)
+    assert_equiv(
+        v,
+        r###"{"id":"550e8400-e29b-41d4-a716-446655440000","at":"2026-03-15T14:30:45Z","email":"ok@example.com","ip":"10.0.0.1","tags":["vip"],"payment":{"method":"pix","pix_key":"pix-001"},"total":500,"priority":"urgent"}"###,
+        false,
+    )
+    // Fails additionalProperties: false
+    assert_equiv(
+        v,
+        r###"{"id":"550e8400-e29b-41d4-a716-446655440000","at":"2026-03-15T14:30:45Z","email":"ok@example.com","ip":"10.0.0.1","tags":["vip"],"payment":{"method":"pix","pix_key":"pix-001"},"total":500,"rogue":true}"###,
+        false,
+    )
+    // Duplicate keys (RFC 8259 last key wins)
+    assert_equiv(
+        v,
+        r###"{"id":"bad","id":"550e8400-e29b-41d4-a716-446655440000","at":"2026-03-15T14:30:45Z","email":"ok@example.com","ip":"10.0.0.1","tags":["vip"],"payment":{"method":"pix","pix_key":"pix-001"},"total":500}"###,
+        true,
+    )
+
+    // Verify zero heap allocations on hot formats and fast-path is_valid
+    assert budget_zero_alloc_formats_check()
+    let good_doc = std.json.Value.parse(
+        r###"{"id":"550e8400-e29b-41d4-a716-446655440000","at":"2026-03-15T14:30:45-03:00","email":"ok@example.com","ip":"10.0.0.1","tags":["vip","express"],"payment":{"method":"card","last4":"4242"},"total":5000,"priority":"urgent"}"###,
+    )?
+    let bad_doc = std.json.Value.parse(
+        r###"{"id":"550e8400-e29b-41d4-a716-446655440000","at":"2026-03-15T14:30:45-03:00","email":"ok@example.com","ip":"10.0.0.1","tags":["vip","express"],"payment":{"method":"card","last4":"4242"},"total":5000,"priority":"urgent","rogue":1}"###,
+    )?
+    assert budget_zero_alloc_is_valid_check(v, good_doc)
+    assert !budget_zero_alloc_is_valid_check(v, bad_doc)
+}
+
+test "api fast-path equivalence: uniqueItems small vs large and numeric equality" {
+    let v = validator_for_str(r###"{"type": "array", "uniqueItems": true}"###)?
+    assert !v.needs_annotations
+    assert_equiv(v, r###"[1, 2, 3, 4, 5, 6, 7, 8]"###, true)
+    assert_equiv(v, r###"[1, 2, 3, 4, 5, 6, 7, 1.0]"###, false)
+    assert_equiv(v, r###"[{"a": 1, "b": 2}, {"b": 2.0, "a": 1}]"###, false)
+    assert_equiv(v, r###"[{"a": 1, "b": 2}, {"b": 3, "a": 1}]"###, true)
+    // Large array (> 32 elements) exercises hash-bucketing path
+    assert_equiv(
+        v,
+        r###"[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35]"###,
+        true,
+    )
+    assert_equiv(
+        v,
+        r###"[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,15.0]"###,
+        false,
+    )
+}
