@@ -1,7 +1,7 @@
 # jsonschema (Blood)
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/jsonschema@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/jsonschema@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure Blood (`v0.0.26`) multi-draft JSON Schema validator supporting **Draft 4**, **Draft 6**, **Draft 7**, **Draft 2019-09**, and **Draft 2020-12**.
@@ -33,7 +33,7 @@ Package {
 Or via `blood pkg add`:
 
 ```sh
-blood pkg add github:blood-libs/jsonschema@v0.1.0
+blood pkg add github:Blood-Libs/jsonschema@v0.2.0
 ```
 
 ---
@@ -197,24 +197,25 @@ Measured directly on Blood `v0.0.26` BIR VM (`blood test --engine vm`) against `
 ---
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `Stranger6667/jsonschema` 0.68.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`9158523795230749171`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `Stranger6667/jsonschema` 0.68.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`9158523795230749171`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Compile a Draft 2020-12 schema (`$defs`/`$ref`, `allOf`/`anyOf`/`oneOf`, `pattern`, `format` assertions, `uniqueItems`, `dependentRequired`) and validate 500 JSON documents (250 valid / 250 invalid).
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 2.025 ms/call | 0.822 ms/call | Rust 2.46× faster |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 4036 KiB | 7196 KiB | -44% |
-| **Native ELF binary** (stripped release) | 1318.7 KiB | 5870.7 KiB | -78% |
-| **Release build time** (cold) | 13.3s | 94.7s | 7.1× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 5.195 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 1151.6 KiB / **402.7 KiB** | N/A | Freestanding Blood only |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 704.4 KiB / **289.9 KiB** | N/A | Freestanding Blood only |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=286 executed=286 passed=286 failed=0 skipped=0 refused=0` (5.23s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 0.453 ms/call | 0.803 ms/call | **Blood 1.77× faster** |
+| **`v0.1.0` → `v0.2.0` speedup** | `2.025 ms` → **`0.453 ms`** | — | **4.47× faster** (5.35× in WASM) |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 3624 KiB | 7632 KiB | -53% |
+| **Native ELF binary** (stripped release) | 1355.0 KiB | 5870.7 KiB | -77% |
+| **Release build time** (cold) | 11.9s | 25.1s | 2.1× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.971 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 1142.1 KiB / **401.8 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 707.9 KiB / **292.8 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=290 executed=290 passed=290 failed=0 skipped=0 refused=0` (4.42s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Rust `jsonschema` fails the freestanding `wasm32-unknown-unknown` (0 host imports) gate because `ahash`/`getrandom` pulls 6 `wasm-bindgen` imports (`getRandomValues`). Blood runs 100% freestanding with 0 host imports, 78% smaller native ELF, 44% lower Peak RSS, and 7× faster release compile.
+> **Honest note:** In `v0.2.0`, static `needs_annotations` analysis and a zero-allocation boolean `is_valid()` fast path (proven with `@budget(max_heap_allocs: 0)`) delivered a **4.47× speedup** (`2.025 ms` → `0.453 ms`), beating Rust by **1.77×** with 53% lower RSS and 77% smaller ELF. Rust `jsonschema` still fails freestanding `wasm32-unknown-unknown` (6 `wasm-bindgen`/`getRandomValues` host imports), while Blood runs 100% freestanding (`0` imports) at `0.971 ms`.
 <!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
