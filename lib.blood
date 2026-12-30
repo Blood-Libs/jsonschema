@@ -1,0 +1,46 @@
+/// Multi-draft JSON Schema validator for Blood (Draft 4, Draft 6, Draft 7, Draft 2019-09, Draft 2020-12).
+///
+/// Pure library (`caps: []`, `0 unsafe`, compatible with native and `wasm32-unknown-unknown`).
+/// Ported independently from Rust `Stranger6667/jsonschema` (MIT).
+namespace jsonschema
+
+/// Creates default compilation options (auto-detect draft, Draft 2020-12 fallback).
+pub fn options() -> Options {
+    Options.new()
+}
+
+/// Compiles `schema` into a reusable `Validator` with default options.
+pub fn validator_for(schema: std.json.Value) -> Validator fails { CompileError } {
+    Options.new().build(schema)?
+}
+
+/// Parses a JSON schema string and compiles it into a reusable `Validator`.
+pub fn validator_for_str(schema_json: str) -> Validator fails { CompileError } {
+    let schema = try { std.json.Value.parse(schema_json)? } catch {
+        std.json.Bad { expected, .. } => fail .InvalidJson { message: "invalid JSON schema (expected ${expected})" },
+    }
+    Options.new().build(schema)?
+}
+
+/// Compiles `schema` with explicit `draft` selection.
+pub fn validator_for_draft(draft: Draft, schema: std.json.Value) -> Validator fails { CompileError } {
+    Options.new().with_draft(draft).build(schema)?
+}
+
+/// One-off boolean validity check (`schema` compiled with default options).
+pub fn is_valid(schema: std.json.Value, instance: std.json.Value) -> bool fails { CompileError } {
+    let v = validator_for(schema)?
+    v.is_valid(instance)
+}
+
+/// One-off validation failing on the first `ValidationError`.
+pub fn validate(schema: std.json.Value, instance: std.json.Value) fails { CompileError, ValidationError } {
+    let v = validator_for(schema)?
+    v.validate(instance)?
+}
+
+/// One-off validation returning all `ValidationError`s.
+pub fn iter_errors(schema: std.json.Value, instance: std.json.Value) -> Vec<ValidationError> fails { CompileError } {
+    let v = validator_for(schema)?
+    v.iter_errors(instance)
+}

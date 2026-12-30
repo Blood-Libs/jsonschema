@@ -1,0 +1,178 @@
+namespace jsonschema
+
+/// Evaluates the official JSON-Schema-Test-Suite `compatibility` constraint string
+/// (per `validation/README.md`) against `draft`.
+priv fn suite_is_compatible(compat: str, draft: Draft) -> bool {
+    if compat.is_empty() { return true }
+    let ver: u64 = match draft {
+        .Draft4 => 4,
+        .Draft6 => 6,
+        .Draft7 => 7,
+        .Draft201909 => 2019,
+        .Draft202012 => 2020,
+    }
+    let parts = compat.split(",")
+    let ok = true
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        let v: u64 = 0
+        if p.starts_with("<=") {
+            v = try { std.num.parse_u64(p[2..p.len()])? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+            ok = ver <= v
+        } else if p.starts_with("=") {
+            v = try { std.num.parse_u64(p[1..p.len()])? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+            ok = ver == v
+        } else {
+            v = try { std.num.parse_u64(p)? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+            ok = ver >= v
+        }
+        if ver <= v { break }
+    }
+    ok
+}
+
+priv fn suite_has_tag(tc: std.json.Value, tag_name: str) -> bool {
+    if tc.get_view("tags") is .Some(tv) {
+        if tv.to_owned() is .List { items } {
+            let elems: [std.json.Value] = items.view_of()
+            for i in 0..elems.len {
+                if elems[i] is .Str { value } {
+                    if value == tag_name { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Runs all compatible test cases from an official JSON-Schema-Test-Suite file JSON string.
+/// `format_mode`:
+/// - `0`: core suite (skips `format-assertion`, validates `format-annotation` & untagged with default options)
+/// - `1`: format-assertion suite (runs only `format-assertion` cases with `should_validate_formats(true)`)
+/// - `2`: optional suite (runs all compatible cases; if `format-assertion` tag is present, enables formats)
+priv fn run_suite_file(
+    draft: Draft,
+    format_mode: u8,
+    file_name: str,
+    suite_json: str,
+) -> (u64, u64, Vec<str>) {
+    let failures: Vec<str> = Vec.new<str>()
+    let passed: u64 = 0
+    let total: u64 = 0
+
+    let root = try { std.json.Value.parse(suite_json)? } catch {
+        std.json.Bad { expected, at, .. } => {
+            failures.push("${file_name}: failed to parse suite JSON at ${at} (expected ${expected})")
+            return (0, 1, move failures)
+        },
+    }
+
+    let cases_val = match root.get_view("tests") {
+        .Some(v) => v.to_owned(),
+        .None => return (0, 0, move failures),
+    }
+    let cases_list = match cases_val {
+        .List { items } => items,
+        _ => return (0, 0, move failures),
+    }
+    let cases: [std.json.Value] = cases_list.view_of()
+
+    for ci in 0..cases.len {
+        let tc = cases[ci]
+        let compat: str = match tc.get_view("compatibility") {
+            .Some(cv) => match cv.as_str_view() { .Some(s) => s.to_owned(), .None => "" },
+            .None => "",
+        }
+        if !suite_is_compatible(compat, draft) { continue }
+
+        let is_fmt_assert = suite_has_tag(tc, "format-assertion")
+        if format_mode == 0u8 && is_fmt_assert { continue }
+        if format_mode == 1u8 && !is_fmt_assert { continue }
+
+        let case_desc: str = match tc.get_view("description") {
+            .Some(dv) => match dv.as_str_view() { .Some(s) => s.to_owned(), .None => "?" },
+            .None => "?",
+        }
+        let schema = match tc.get_view("schema") {
+            .Some(sv) => sv.to_owned(),
+            .None => continue,
+        }
+
+        let opts = Options.new().with_draft(draft)
+        if format_mode == 1u8 || (format_mode == 2u8 && is_fmt_assert) {
+            opts = opts.should_validate_formats(true)
+        }
+
+        // Load case-scoped externalSchemas via `Options.with_resource`
+        if tc.get_view("externalSchemas") is .Some(ev) {
+            if ev.to_owned() is .Object { keys, values } {
+                let ks: [str] = keys.view_of()
+                let vs: [std.json.Value] = values.view_of()
+                let en = std.num.min<u64>(ks.len, vs.len)
+                for j in 0..en {
+                    opts = opts.with_resource(ks[j], vs[j].clone())
+                }
+            }
+        }
+
+        let tests_val = match tc.get_view("tests") {
+            .Some(tv) => tv.to_owned(),
+            .None => continue,
+        }
+        let tests_buf = match tests_val {
+            .List { items } => items,
+            _ => continue,
+        }
+        let tests_arr: [std.json.Value] = tests_buf.view_of()
+
+        let compiled_res: Option<Validator> = try { .Some(opts.build(schema)?) } catch {
+            e => {
+                for ti in 0..tests_arr.len {
+                    let _ = ti
+                    total += 1
+                }
+                failures.push("${file_name} | ${case_desc}: compile error: ${e}")
+                .None
+            },
+        }
+        let validator = match compiled_res {
+            .Some(v) => v,
+            .None => continue,
+        }
+
+        for ti in 0..tests_arr.len {
+            let t = tests_arr[ti]
+            let tdesc: str = match t.get_view("description") {
+                .Some(dv) => match dv.as_str_view() { .Some(s) => s.to_owned(), .None => "?" },
+                .None => "?",
+            }
+            let data = match t.get_view("data") {
+                .Some(dv) => dv.to_owned(),
+                .None => continue,
+            }
+            let expected: bool = match t.get_view("valid") {
+                .Some(vv) => match vv.as_bool() { .Some(b) => b, .None => false },
+                .None => continue,
+            }
+            total += 1
+            let got = validator.is_valid(data)
+            if got == expected {
+                passed += 1
+            } else {
+                failures.push("${file_name} | ${case_desc} :: ${tdesc} (expected ${expected}, got ${got})")
+            }
+        }
+    }
+
+    (passed, total, move failures)
+}
+
+priv fn assert_suite_file(draft: Draft, format_mode: u8, file_name: str, suite_json: str) {
+    let (passed, total, failures) = run_suite_file(draft, format_mode, file_name, suite_json)
+    let _ = passed
+    let _ = total
+    if !failures.is_empty() {
+        let preview = std.text.join(failures, "\n  ")
+        assert preview == ""
+    }
+}

@@ -1,0 +1,69 @@
+namespace jsonschema
+
+test "format_assert_format_email" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-email.json", fixture_format_email())
+}
+
+test "format_assert_format_uri" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-uri.json", fixture_format_uri())
+}
+
+test "format_assert_format_uri_reference" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-uri-reference.json", fixture_format_uri_reference())
+}
+
+test "format_assert_format_iri" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-iri.json", fixture_format_iri())
+}
+
+test "format_assert_format_iri_reference" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-iri-reference.json", fixture_format_iri_reference())
+}
+
+test "format_assert_format_uri_template" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-uri-template.json", fixture_format_uri_template())
+}
+
+test "format_assert_format_ipv4" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-ipv4.json", fixture_format_ipv4())
+}
+
+test "format_assert_format_ipv6" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-ipv6.json", fixture_format_ipv6())
+}
+
+test "format_assert_format_uuid" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-uuid.json", fixture_format_uuid())
+}
+
+test "format_assert_format_date" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-date.json", fixture_format_date())
+}
+
+test "format_assert_format_time" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-time.json", fixture_format_time())
+}
+
+test "format_assert_format_date_time" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-date-time.json", fixture_format_date_time())
+}
+
+test "format_assert_format_duration" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-duration.json", fixture_format_duration())
+}
+
+test "format_assert_format_hostname" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-hostname.json", fixture_format_hostname())
+}
+
+test "format_assert_format_json_pointer" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-json-pointer.json", fixture_format_json_pointer())
+}
+
+test "format_assert_format_relative_json_pointer" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-relative-json-pointer.json", fixture_format_relative_json_pointer())
+}
+
+test "format_assert_format_regex" {
+    assert_suite_file(Draft.Draft202012, 1u8, "format-regex.json", fixture_format_regex())
+}

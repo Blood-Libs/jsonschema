@@ -1,0 +1,655 @@
+namespace jsonschema
+
+/// Compiled ECMA-262 regular expression backed by `pkg/regex` (linear-time DFA/PikeVM primary
+/// path with bounded-backtracking PCRE fallback for lookaround and backreferences).
+pub enum CompiledRegex {
+    Fast { matcher: regex.Matcher },
+    Pcre { matcher: regex.PcreMatcher },
+    AlwaysMatch,
+    NeverMatch,
+}
+
+/// Tests whether `text` matches `re` anywhere (unanchored substring match per JSON Schema).
+pub fn CompiledRegex.is_match(re: CompiledRegex, text: str) -> bool {
+    match re {
+        .AlwaysMatch => true,
+        .NeverMatch => false,
+        .Fast { matcher } => matcher.is_match_bytes_at(text, 0),
+        .Pcre { matcher } => matcher.is_match(text),
+    }
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ffu32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0xffffu32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_n(b: [u8], pos: u64, count: u64) -> Option<u32> {
+    if pos + count > b.len { return .None }
+    let val: u32 = 0
+    for k in 0..count {
+        let d = match hex_nibble(b[pos + k]) { .Some(v) => v, .None => return .None }
+        val = (val << 4u32) | d
+    }
+    .Some(val)
+}
+
+priv fn push_escaped_ascii_for_regex(mut out: std.bytes.Bytes, ch: u8, in_class: bool) {
+    if in_class {
+        if ch == '\\' || ch == ']' || ch == '[' || ch == '-' || ch == '^' || ch == '&' || ch == '~' {
+            out.push_byte('\\')
+            out.push_byte(ch)
+        } else if ch < 0x20u8 || ch == 0x7fu8 {
+            push_hex2(mut out, ch)
+        } else {
+            out.push_byte(ch)
+        }
+    } else {
+        if ch == '\\' || ch == '.' || ch == '+' || ch == '*' || ch == '?'
+            || ch == '(' || ch == ')' || ch == '|' || ch == '[' || ch == ']'
+            || ch == '{' || ch == '}' || ch == '^' || ch == '$' {
+            out.push_byte('\\')
+            out.push_byte(ch)
+        } else if ch < 0x20u8 || ch == 0x7fu8 {
+            push_hex2(mut out, ch)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+}
+
+priv fn hex_digit_upper(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'A' + (v - 10u8) }
+}
+
+priv fn push_hex2(mut out: std.bytes.Bytes, b: u8) {
+    out.push_str("\\x")
+    out.push_byte(hex_digit_upper((b >> 4u8) & 0xfu8))
+    out.push_byte(hex_digit_upper(b & 0xfu8))
+}
+
+priv fn push_cp_for_regex(mut out: std.bytes.Bytes, cp: u32, in_class: bool) {
+    if cp < 0x80u32 {
+        push_escaped_ascii_for_regex(mut out, cp.to_u8(), in_class)
+    } else {
+        push_utf8_scalar(mut out, cp)
+    }
+}
+
+/// Pushes ECMA-262 WhiteSpace + LineTerminator characters (inside a `[...]`).
+priv fn push_ecma_ws_body(mut out: std.bytes.Bytes) {
+    out.push_str("\\t\\n\\v\\f\\r ")
+    push_utf8_scalar(mut out, 0x00a0u32)
+    push_utf8_scalar(mut out, 0x1680u32)
+    push_utf8_scalar(mut out, 0x2000u32)
+    out.push_byte('-')
+    push_utf8_scalar(mut out, 0x200au32)
+    push_utf8_scalar(mut out, 0x2028u32)
+    push_utf8_scalar(mut out, 0x2029u32)
+    push_utf8_scalar(mut out, 0x202fu32)
+    push_utf8_scalar(mut out, 0x205fu32)
+    push_utf8_scalar(mut out, 0x3000u32)
+    push_utf8_scalar(mut out, 0xfeffu32)
+}
+
+/// Pushes the complement of ASCII digits inside `[...]` without nested class syntax.
+priv fn push_non_digit_class_body(mut out: std.bytes.Bytes) {
+    out.push_str("\\x00-\\x2F\\x3A-")
+    push_utf8_scalar(mut out, 0x10ffffu32)
+}
+
+/// Pushes the complement of ASCII word chars `[0-9A-Za-z_]` inside `[...]`.
+priv fn push_non_word_class_body(mut out: std.bytes.Bytes) {
+    out.push_str("\\x00-\\x2F\\x3A-\\x40\\x5B-\\x5E\\x60\\x7B-")
+    push_utf8_scalar(mut out, 0x10ffffu32)
+}
+
+/// Pushes the complement of ECMA-262 whitespace inside `[...]`.
+priv fn push_non_ws_class_body(mut out: std.bytes.Bytes) {
+    out.push_str("\\x00-\\x08\\x0E-\\x1F\\x21-\\x7F")
+    push_utf8_scalar(mut out, 0x0080u32)
+    out.push_byte('-')
+    push_utf8_scalar(mut out, 0x009fu32)
+    push_utf8_scalar(mut out, 0x00a1u32)
+    out.push_byte('-')
+    push_utf8_scalar(mut out, 0x167fu32)
+    push_utf8_scalar(mut out, 0x1681u32)
+    out.push_byte('-')
+    push_utf8_scalar(mut out, 0x1fffu32)
+    push_utf8_scalar(mut out, 0x200bu32)
+    out.push_byte('-')
+    push_utf8_scalar(mut out, 0x2027u32)
+    push_utf8_scalar(mut out, 0x202au32)
+    out.push_byte('-')
+    push_utf8_scalar(mut out, 0x202eu32)
+    push_utf8_scalar(mut out, 0x2030u32)
+    out.push_byte('-')
+    push_utf8_scalar(mut out, 0x205eu32)
+    push_utf8_scalar(mut out, 0x2060u32)
+    out.push_byte('-')
+    push_utf8_scalar(mut out, 0x2fffu32)
+    push_utf8_scalar(mut out, 0x3001u32)
+    out.push_byte('-')
+    push_utf8_scalar(mut out, 0xfefeu32)
+    push_utf8_scalar(mut out, 0xff00u32)
+    out.push_byte('-')
+    push_utf8_scalar(mut out, 0x10ffffu32)
+}
+
+/// Decodes one UTF-8 scalar at `b[pos..]` returning `(scalar, next_pos)`.
+priv fn decode_utf8_at(b: [u8], pos: u64) -> (u32, u64) {
+    let b0 = b[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), pos + 1)
+    }
+    if (b0 & 0xe0u8) == 0xc0u8 && pos + 1 < b.len {
+        let cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (b[pos + 1] & 0x3fu8).to_u32()
+        return (cp, pos + 2)
+    }
+    if (b0 & 0xf0u8) == 0xe0u8 && pos + 2 < b.len {
+        let cp = ((b0 & 0x0fu8).to_u32() << 12u32)
+            | ((b[pos + 1] & 0x3fu8).to_u32() << 6u32)
+            | (b[pos + 2] & 0x3fu8).to_u32()
+        return (cp, pos + 3)
+    }
+    if (b0 & 0xf8u8) == 0xf0u8 && pos + 3 < b.len {
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b[pos + 1] & 0x3fu8).to_u32() << 12u32)
+            | ((b[pos + 2] & 0x3fu8).to_u32() << 6u32)
+            | (b[pos + 3] & 0x3fu8).to_u32()
+        return (cp, pos + 4)
+    }
+    (b0.to_u32(), pos + 1)
+}
+
+/// Parses an ECMA-262 `\uXXXX` (including surrogate pairs) or `\u{H+}` escape starting at `pos`
+/// right after `\u`. Returns `(codepoint, next_pos)` or `.None` if malformed.
+priv fn parse_unicode_escape(b: [u8], pos: u64) -> Option<(u32, u64)> {
+    let n = b.len
+    if pos >= n { return .None }
+    if b[pos] == '{' {
+        let j = pos + 1
+        let val: u32 = 0
+        let digits: u64 = 0
+        while j < n && b[j] != '}' {
+            let d = match hex_nibble(b[j]) { .Some(v) => v, .None => return .None }
+            if val > 0x10ffffu32 { return .None }
+            val = (val << 4u32) | d
+            digits += 1
+            j += 1
+        }
+        if digits == 0 || j >= n || b[j] != '}' || val > 0x10ffffu32 { return .None }
+        return .Some((val, j + 1))
+    }
+    let hi = match parse_hex_n(b, pos, 4) { .Some(v) => v, .None => return .None }
+    let next = pos + 4
+    if hi >= 0xd800u32 && hi <= 0xdbffu32 && next + 6 <= n && b[next] == '\\' && b[next + 1] == 'u' {
+        if parse_hex_n(b, next + 2, 4) is .Some(lo) {
+            if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                let cp = 0x10000u32 + (((hi - 0xd800u32) << 10u32) | (lo - 0xdc00u32))
+                return .Some((cp, next + 6))
+            }
+        }
+    }
+    .Some((hi, next))
+}
+
+/// Parses a single class atom starting at `b[i]` inside `[...]`.
+/// Returns `(Option<scalar_value_for_range_check>, next_i)` or `.None` on syntax error.
+/// A multi-char class escape (`\d`, `\w`, `\s`, `\p{...}`) returns `(.None, next_i)` for scalar value.
+priv fn translate_class_atom(b: [u8], i: u64, mut out: std.bytes.Bytes) -> Option<(Option<u32>, u64)> {
+    let n = b.len
+    if i >= n { return .None }
+    if b[i] == '\\' {
+        if i + 1 >= n { return .None }
+        let c = b[i + 1]
+        if c == 'd' {
+            out.push_str("0-9")
+            return .Some((.None, i + 2))
+        } else if c == 'D' {
+            push_non_digit_class_body(mut out)
+            return .Some((.None, i + 2))
+        } else if c == 'w' {
+            out.push_str("A-Za-z0-9_")
+            return .Some((.None, i + 2))
+        } else if c == 'W' {
+            push_non_word_class_body(mut out)
+            return .Some((.None, i + 2))
+        } else if c == 's' {
+            push_ecma_ws_body(mut out)
+            return .Some((.None, i + 2))
+        } else if c == 'S' {
+            push_non_ws_class_body(mut out)
+            return .Some((.None, i + 2))
+        } else if c == 'b' {
+            // In ECMA-262 character class, \b is U+0008 BACKSPACE.
+            out.push_str("\\x08")
+            return .Some((.Some(8u32), i + 2))
+        } else if c == 't' {
+            out.push_str("\\t")
+            return .Some((.Some(9u32), i + 2))
+        } else if c == 'n' {
+            out.push_str("\\n")
+            return .Some((.Some(10u32), i + 2))
+        } else if c == 'v' {
+            out.push_str("\\x0B")
+            return .Some((.Some(11u32), i + 2))
+        } else if c == 'f' {
+            out.push_str("\\f")
+            return .Some((.Some(12u32), i + 2))
+        } else if c == 'r' {
+            out.push_str("\\r")
+            return .Some((.Some(13u32), i + 2))
+        } else if c == '0' {
+            if i + 2 < n && b[i + 2] >= '0' && b[i + 2] <= '9' {
+                return .None
+            }
+            out.push_str("\\x00")
+            return .Some((.Some(0u32), i + 2))
+        } else if c == 'c' {
+            if i + 2 >= n { return .None }
+            let ctrl = b[i + 2]
+            if (ctrl >= 'A' && ctrl <= 'Z') || (ctrl >= 'a' && ctrl <= 'z') {
+                let code = (ctrl & 31u8)
+                push_hex2(mut out, code)
+                return .Some((.Some(code.to_u32()), i + 3))
+            }
+            return .None
+        } else if c == 'x' {
+            let v = match parse_hex_n(b, i + 2, 2) { .Some(x) => x, .None => return .None }
+            push_cp_for_regex(mut out, v, true)
+            return .Some((.Some(v), i + 4))
+        } else if c == 'u' {
+            let (cp, next) = match parse_unicode_escape(b, i + 2) { .Some(p) => p, .None => return .None }
+            push_cp_for_regex(mut out, cp, true)
+            return .Some((.Some(cp), next))
+        } else if c == 'p' || c == 'P' {
+            if i + 2 >= n || b[i + 2] != '{' { return .None }
+            let j = i + 3
+            while j < n && b[j] != '}' { j += 1 }
+            if j >= n || j == i + 3 { return .None }
+            out.push_bytes(b[i..(j + 1)])
+            return .Some((.None, j + 1))
+        } else {
+            let (cp, next) = decode_utf8_at(b, i + 1)
+            push_cp_for_regex(mut out, cp, true)
+            return .Some((.Some(cp), next))
+        }
+    }
+    let (cp, next) = decode_utf8_at(b, i)
+    push_cp_for_regex(mut out, cp, true)
+    .Some((.Some(cp), next))
+}
+
+/// Validates and translates an ECMA-262 regular expression into `pkg/regex` syntax.
+/// Returns `Ok(translated)` or `None` if the pattern is syntactically invalid ECMA-262.
+pub fn translate_ecma_regex(pattern: str) -> Option<str> {
+    let b: [u8] = pattern
+    let n = b.len
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let i: u64 = 0
+    let paren_depth: u64 = 0
+    // prev_kind: 0 = Nothing/Start/Alt, 1 = Atom, 2 = Assertion, 3 = Quantifier
+    let prev_kind: u8 = 0
+
+    while i < n {
+        let c = b[i]
+        if c == '(' {
+            paren_depth += 1
+            if i + 1 < n && b[i + 1] == '?' {
+                if i + 2 >= n { return .None }
+                let tag = b[i + 2]
+                if tag == ':' {
+                    out.push_str("(?:")
+                    i += 3
+                } else if tag == '=' || tag == '!' {
+                    out.push_byte('(')
+                    out.push_byte('?')
+                    out.push_byte(tag)
+                    i += 3
+                } else if tag == '<' {
+                    if i + 3 >= n { return .None }
+                    let tag2 = b[i + 3]
+                    if tag2 == '=' || tag2 == '!' {
+                        out.push_str("(?<")
+                        out.push_byte(tag2)
+                        i += 4
+                    } else {
+                        // Named capture group (?<name>...)
+                        let j = i + 3
+                        while j < n && b[j] != '>' { j += 1 }
+                        if j >= n || j == i + 3 { return .None }
+                        out.push_bytes(b[i..(j + 1)])
+                        i = j + 1
+                    }
+                } else {
+                    // Pattern modifiers (?i:...) / (?i-m:...)
+                    let j = i + 2
+                    let seen_dash = false
+                    while j < n && b[j] != ':' {
+                        let fc = b[j]
+                        if fc == '-' {
+                            if seen_dash { return .None }
+                            seen_dash = true
+                        } else if fc == 'i' || fc == 'm' || fc == 's' {
+                            // allowed ES2025 modifier
+                        } else {
+                            return .None
+                        }
+                        j += 1
+                    }
+                    if j >= n { return .None }
+                    out.push_bytes(b[i..(j + 1)])
+                    i = j + 1
+                }
+            } else {
+                out.push_byte('(')
+                i += 1
+            }
+            prev_kind = 0
+        } else if c == ')' {
+            if paren_depth == 0 { return .None }
+            paren_depth -= 1
+            out.push_byte(')')
+            i += 1
+            prev_kind = 1
+        } else if c == '|' {
+            out.push_byte('|')
+            i += 1
+            prev_kind = 0
+        } else if c == '^' {
+            out.push_str("\\A")
+            i += 1
+            prev_kind = 2
+        } else if c == '$' {
+            out.push_str("\\z")
+            i += 1
+            prev_kind = 2
+        } else if c == '.' {
+            out.push_str("[^\\n\\r")
+            push_utf8_scalar(mut out, 0x2028u32)
+            push_utf8_scalar(mut out, 0x2029u32)
+            out.push_byte(']')
+            i += 1
+            prev_kind = 1
+        } else if c == '*' || c == '+' || c == '?' {
+            if prev_kind != 1 { return .None }
+            out.push_byte(c)
+            i += 1
+            if i < n && b[i] == '?' {
+                out.push_byte('?')
+                i += 1
+            }
+            prev_kind = 3
+        } else if c == '{' {
+            // Check if this is a valid quantifier {m}, {m,}, {m,n}
+            let j = i + 1
+            let m_start = j
+            while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
+            let m_end = j
+            let is_quant = false
+            let q_end: u64 = i
+            if m_end > m_start {
+                if j < n && b[j] == '}' {
+                    is_quant = true
+                    q_end = j + 1
+                } else if j < n && b[j] == ',' {
+                    let k = j + 1
+                    let max_start = k
+                    while k < n && b[k] >= '0' && b[k] <= '9' { k += 1 }
+                    if k < n && b[k] == '}' {
+                        if k > max_start {
+                            let lo = try { std.num.parse_u64(pattern[m_start..m_end])? } catch { std.Malformed { .. } | std.Overflow {} => return .None }
+                            let hi = try { std.num.parse_u64(pattern[max_start..k])? } catch { std.Malformed { .. } | std.Overflow {} => return .None }
+                            if lo > hi { return .None }
+                        }
+                        is_quant = true
+                        q_end = k + 1
+                    }
+                }
+            }
+            if is_quant {
+                if prev_kind != 1 { return .None }
+                out.push_bytes(b[i..q_end])
+                i = q_end
+                if i < n && b[i] == '?' {
+                    out.push_byte('?')
+                    i += 1
+                }
+                prev_kind = 3
+            } else {
+                out.push_str("\\{")
+                i += 1
+                prev_kind = 1
+            }
+        } else if c == '}' {
+            out.push_str("\\}")
+            i += 1
+            prev_kind = 1
+        } else if c == ']' {
+            out.push_str("\\]")
+            i += 1
+            prev_kind = 1
+        } else if c == '[' {
+            // Character class
+            let j = i + 1
+            let negated = false
+            if j < n && b[j] == '^' {
+                negated = true
+                j += 1
+            }
+            if j >= n { return .None }
+            if b[j] == ']' {
+                // Empty class: [] never matches; [^] matches any char including newline.
+                if negated {
+                    out.push_str("[\\s\\S]")
+                } else {
+                    out.push_str("[^\\s\\S]")
+                }
+                i = j + 1
+                prev_kind = 1
+            } else {
+                out.push_byte('[')
+                if negated { out.push_byte('^') }
+                let closed = false
+                while j < n {
+                    if b[j] == ']' {
+                        out.push_byte(']')
+                        j += 1
+                        closed = true
+                        break
+                    }
+                    let (first_cp, next_j) = match translate_class_atom(b, j, mut out) {
+                        .Some(res) => res,
+                        .None => return .None,
+                    }
+                    j = next_j
+                    // Check for range a-b
+                    if j < n && b[j] == '-' && j + 1 < n && b[j + 1] != ']' {
+                        out.push_byte('-')
+                        let (second_cp, next_j2) = match translate_class_atom(b, j + 1, mut out) {
+                            .Some(res) => res,
+                            .None => return .None,
+                        }
+                        match (first_cp, second_cp) {
+                            (.Some(lo), .Some(hi)) => {
+                                if lo > hi { return .None }
+                            },
+                            _ => return .None,
+                        }
+                        j = next_j2
+                    }
+                }
+                if !closed { return .None }
+                i = j
+                prev_kind = 1
+            }
+        } else if c == '\\' {
+            if i + 1 >= n { return .None }
+            let nc = b[i + 1]
+            if nc == 'd' {
+                out.push_str("[0-9]")
+                i += 2
+                prev_kind = 1
+            } else if nc == 'D' {
+                out.push_str("[^0-9]")
+                i += 2
+                prev_kind = 1
+            } else if nc == 'w' {
+                out.push_str("[A-Za-z0-9_]")
+                i += 2
+                prev_kind = 1
+            } else if nc == 'W' {
+                out.push_str("[^A-Za-z0-9_]")
+                i += 2
+                prev_kind = 1
+            } else if nc == 's' {
+                out.push_byte('[')
+                push_ecma_ws_body(mut out)
+                out.push_byte(']')
+                i += 2
+                prev_kind = 1
+            } else if nc == 'S' {
+                out.push_str("[^")
+                push_ecma_ws_body(mut out)
+                out.push_byte(']')
+                i += 2
+                prev_kind = 1
+            } else if nc == 'b' || nc == 'B' {
+                out.push_byte('\\')
+                out.push_byte(nc)
+                i += 2
+                prev_kind = 2
+            } else if nc == 't' || nc == 'n' || nc == 'f' || nc == 'r' {
+                out.push_byte('\\')
+                out.push_byte(nc)
+                i += 2
+                prev_kind = 1
+            } else if nc == 'v' {
+                out.push_str("\\x0B")
+                i += 2
+                prev_kind = 1
+            } else if nc == '0' {
+                if i + 2 < n && b[i + 2] >= '0' && b[i + 2] <= '9' {
+                    return .None
+                }
+                out.push_str("\\x00")
+                i += 2
+                prev_kind = 1
+            } else if nc >= '1' && nc <= '9' {
+                // Backreference \1..\99
+                let j = i + 1
+                while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
+                out.push_bytes(b[i..j])
+                i = j
+                prev_kind = 1
+            } else if nc == 'k' && i + 2 < n && b[i + 2] == '<' {
+                // Named backreference \k<name>
+                let j = i + 3
+                while j < n && b[j] != '>' { j += 1 }
+                if j >= n || j == i + 3 { return .None }
+                out.push_bytes(b[i..(j + 1)])
+                i = j + 1
+                prev_kind = 1
+            } else if nc == 'c' {
+                if i + 2 >= n { return .None }
+                let ctrl = b[i + 2]
+                if (ctrl >= 'A' && ctrl <= 'Z') || (ctrl >= 'a' && ctrl <= 'z') {
+                    push_hex2(mut out, ctrl & 31u8)
+                    i += 3
+                    prev_kind = 1
+                } else {
+                    return .None
+                }
+            } else if nc == 'x' {
+                let v = match parse_hex_n(b, i + 2, 2) { .Some(x) => x, .None => return .None }
+                push_cp_for_regex(mut out, v, false)
+                i += 4
+                prev_kind = 1
+            } else if nc == 'u' {
+                let (cp, next) = match parse_unicode_escape(b, i + 2) { .Some(p) => p, .None => return .None }
+                push_cp_for_regex(mut out, cp, false)
+                i = next
+                prev_kind = 1
+            } else if nc == 'p' || nc == 'P' {
+                if i + 2 >= n || b[i + 2] != '{' { return .None }
+                let j = i + 3
+                while j < n && b[j] != '}' { j += 1 }
+                if j >= n || j == i + 3 { return .None }
+                out.push_bytes(b[i..(j + 1)])
+                i = j + 1
+                prev_kind = 1
+            } else {
+                // Identity escape (punctuation / symbol)
+                let (cp, next) = decode_utf8_at(b, i + 1)
+                push_cp_for_regex(mut out, cp, false)
+                i = next
+                prev_kind = 1
+            }
+        } else {
+            let (cp, next) = decode_utf8_at(b, i)
+            push_utf8_scalar(mut out, cp)
+            i = next
+            prev_kind = 1
+        }
+    }
+
+    if paren_depth != 0 { return .None }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Validates whether `pattern` is a syntactically valid ECMA-262 regular expression.
+pub fn is_valid_ecma_regex(pattern: str) -> bool {
+    translate_ecma_regex(pattern).is_some()
+}
+
+/// Compiles an ECMA-262 regular expression into a `CompiledRegex`.
+pub fn compile_ecma_regex(pattern: str) -> CompiledRegex fails { CompileError } {
+    if pattern.is_empty() { return .AlwaysMatch }
+    let translated = match translate_ecma_regex(pattern) {
+        .Some(t) => t,
+        .None => fail .InvalidRegex { pattern: pattern.clone(), message: "invalid ECMA-262 regular expression" },
+    }
+    let fast_res: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(translated, regex.CompileOptions { budget: .Runtime })?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+    if fast_res is .Some(m) {
+        return .Fast { matcher: move m }
+    }
+    let pcre_res: Option<regex.PcreMatcher> = try {
+        .Some(regex.compile_pcre(translated)?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+    if pcre_res is .Some(pm) {
+        return .Pcre { matcher: move pm }
+    }
+    fail .InvalidRegex { pattern: pattern.clone(), message: "regular expression could not be compiled by engine" }
+}

@@ -1,0 +1,25 @@
+namespace jsonschema
+
+test "optional_bignum" {
+    assert_suite_file(Draft.Draft202012, 2u8, "optional/bignum.json", fixture_opt_bignum())
+}
+
+test "optional_float_overflow" {
+    assert_suite_file(Draft.Draft202012, 2u8, "optional/float-overflow.json", fixture_opt_float_overflow())
+}
+
+test "optional_ecmascript_regex" {
+    assert_suite_file(Draft.Draft202012, 2u8, "optional/ecmascript-regex.json", fixture_opt_ecmascript_regex())
+}
+
+test "optional_non_bmp_regex" {
+    assert_suite_file(Draft.Draft202012, 2u8, "optional/non-bmp-regex.json", fixture_opt_non_bmp_regex())
+}
+
+test "optional_cross_draft" {
+    assert_suite_file(Draft.Draft202012, 2u8, "optional/cross-draft.json", fixture_opt_cross_draft())
+}
+
+test "optional_format_assertion" {
+    assert_suite_file(Draft.Draft202012, 2u8, "optional/format-assertion.json", fixture_opt_format_assertion())
+}

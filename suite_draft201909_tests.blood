@@ -1,0 +1,241 @@
+namespace jsonschema
+
+test "draft201909_core_additionalProperties" {
+    assert_suite_file(Draft.Draft201909, 0u8, "additionalProperties.json", fixture_additionalProperties())
+}
+
+test "draft201909_core_allOf" {
+    assert_suite_file(Draft.Draft201909, 0u8, "allOf.json", fixture_allOf())
+}
+
+test "draft201909_core_anchor" {
+    assert_suite_file(Draft.Draft201909, 0u8, "anchor.json", fixture_anchor())
+}
+
+test "draft201909_core_anyOf" {
+    assert_suite_file(Draft.Draft201909, 0u8, "anyOf.json", fixture_anyOf())
+}
+
+test "draft201909_core_boolean_schema" {
+    assert_suite_file(Draft.Draft201909, 0u8, "boolean_schema.json", fixture_boolean_schema())
+}
+
+test "draft201909_core_const" {
+    assert_suite_file(Draft.Draft201909, 0u8, "const.json", fixture_const())
+}
+
+test "draft201909_core_contains" {
+    assert_suite_file(Draft.Draft201909, 0u8, "contains.json", fixture_contains())
+}
+
+test "draft201909_core_content" {
+    assert_suite_file(Draft.Draft201909, 0u8, "content.json", fixture_content())
+}
+
+test "draft201909_core_default" {
+    assert_suite_file(Draft.Draft201909, 0u8, "default.json", fixture_default())
+}
+
+test "draft201909_core_dependentRequired" {
+    assert_suite_file(Draft.Draft201909, 0u8, "dependentRequired.json", fixture_dependentRequired())
+}
+
+test "draft201909_core_dependentSchemas" {
+    assert_suite_file(Draft.Draft201909, 0u8, "dependentSchemas.json", fixture_dependentSchemas())
+}
+
+test "draft201909_core_enum" {
+    assert_suite_file(Draft.Draft201909, 0u8, "enum.json", fixture_enum())
+}
+
+test "draft201909_core_format_date_time" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-date-time.json", fixture_format_date_time())
+}
+
+test "draft201909_core_format_date" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-date.json", fixture_format_date())
+}
+
+test "draft201909_core_format_duration" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-duration.json", fixture_format_duration())
+}
+
+test "draft201909_core_format_email" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-email.json", fixture_format_email())
+}
+
+test "draft201909_core_format_hostname" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-hostname.json", fixture_format_hostname())
+}
+
+test "draft201909_core_format_idn_email" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-idn-email.json", fixture_format_idn_email())
+}
+
+test "draft201909_core_format_idn_hostname" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-idn-hostname.json", fixture_format_idn_hostname())
+}
+
+test "draft201909_core_format_ipv4" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-ipv4.json", fixture_format_ipv4())
+}
+
+test "draft201909_core_format_ipv6" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-ipv6.json", fixture_format_ipv6())
+}
+
+test "draft201909_core_format_iri_reference" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-iri-reference.json", fixture_format_iri_reference())
+}
+
+test "draft201909_core_format_iri" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-iri.json", fixture_format_iri())
+}
+
+test "draft201909_core_format_json_pointer" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-json-pointer.json", fixture_format_json_pointer())
+}
+
+test "draft201909_core_format_regex" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-regex.json", fixture_format_regex())
+}
+
+test "draft201909_core_format_relative_json_pointer" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-relative-json-pointer.json", fixture_format_relative_json_pointer())
+}
+
+test "draft201909_core_format_time" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-time.json", fixture_format_time())
+}
+
+test "draft201909_core_format_unknown" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-unknown.json", fixture_format_unknown())
+}
+
+test "draft201909_core_format_uri_reference" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-uri-reference.json", fixture_format_uri_reference())
+}
+
+test "draft201909_core_format_uri_template" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-uri-template.json", fixture_format_uri_template())
+}
+
+test "draft201909_core_format_uri" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-uri.json", fixture_format_uri())
+}
+
+test "draft201909_core_format_uuid" {
+    assert_suite_file(Draft.Draft201909, 0u8, "format-uuid.json", fixture_format_uuid())
+}
+
+test "draft201909_core_id" {
+    assert_suite_file(Draft.Draft201909, 0u8, "id.json", fixture_id())
+}
+
+test "draft201909_core_if_then_else" {
+    assert_suite_file(Draft.Draft201909, 0u8, "if-then-else.json", fixture_if_then_else())
+}
+
+test "draft201909_core_infinite_loop_detection" {
+    assert_suite_file(Draft.Draft201909, 0u8, "infinite-loop-detection.json", fixture_infinite_loop_detection())
+}
+
+test "draft201909_core_items" {
+    assert_suite_file(Draft.Draft201909, 0u8, "items.json", fixture_items())
+}
+
+test "draft201909_core_maxItems" {
+    assert_suite_file(Draft.Draft201909, 0u8, "maxItems.json", fixture_maxItems())
+}
+
+test "draft201909_core_maxLength" {
+    assert_suite_file(Draft.Draft201909, 0u8, "maxLength.json", fixture_maxLength())
+}
+
+test "draft201909_core_maxProperties" {
+    assert_suite_file(Draft.Draft201909, 0u8, "maxProperties.json", fixture_maxProperties())
+}
+
+test "draft201909_core_maximum" {
+    assert_suite_file(Draft.Draft201909, 0u8, "maximum.json", fixture_maximum())
+}
+
+test "draft201909_core_minItems" {
+    assert_suite_file(Draft.Draft201909, 0u8, "minItems.json", fixture_minItems())
+}
+
+test "draft201909_core_minLength" {
+    assert_suite_file(Draft.Draft201909, 0u8, "minLength.json", fixture_minLength())
+}
+
+test "draft201909_core_minProperties" {
+    assert_suite_file(Draft.Draft201909, 0u8, "minProperties.json", fixture_minProperties())
+}
+
+test "draft201909_core_minimum" {
+    assert_suite_file(Draft.Draft201909, 0u8, "minimum.json", fixture_minimum())
+}
+
+test "draft201909_core_multipleOf" {
+    assert_suite_file(Draft.Draft201909, 0u8, "multipleOf.json", fixture_multipleOf())
+}
+
+test "draft201909_core_not" {
+    assert_suite_file(Draft.Draft201909, 0u8, "not.json", fixture_not())
+}
+
+test "draft201909_core_oneOf" {
+    assert_suite_file(Draft.Draft201909, 0u8, "oneOf.json", fixture_oneOf())
+}
+
+test "draft201909_core_pattern" {
+    assert_suite_file(Draft.Draft201909, 0u8, "pattern.json", fixture_pattern())
+}
+
+test "draft201909_core_patternProperties" {
+    assert_suite_file(Draft.Draft201909, 0u8, "patternProperties.json", fixture_patternProperties())
+}
+
+test "draft201909_core_properties" {
+    assert_suite_file(Draft.Draft201909, 0u8, "properties.json", fixture_properties())
+}
+
+test "draft201909_core_propertyNames" {
+    assert_suite_file(Draft.Draft201909, 0u8, "propertyNames.json", fixture_propertyNames())
+}
+
+test "draft201909_core_recursiveRef" {
+    assert_suite_file(Draft.Draft201909, 0u8, "recursiveRef.json", fixture_recursiveRef())
+}
+
+test "draft201909_core_ref_legacy" {
+    assert_suite_file(Draft.Draft201909, 0u8, "ref-legacy.json", fixture_ref_legacy())
+}
+
+test "draft201909_core_ref" {
+    assert_suite_file(Draft.Draft201909, 0u8, "ref.json", fixture_ref())
+}
+
+test "draft201909_core_required" {
+    assert_suite_file(Draft.Draft201909, 0u8, "required.json", fixture_required())
+}
+
+test "draft201909_core_type" {
+    assert_suite_file(Draft.Draft201909, 0u8, "type.json", fixture_type())
+}
+
+test "draft201909_core_unevaluatedItems" {
+    assert_suite_file(Draft.Draft201909, 0u8, "unevaluatedItems.json", fixture_unevaluatedItems())
+}
+
+test "draft201909_core_unevaluatedProperties" {
+    assert_suite_file(Draft.Draft201909, 0u8, "unevaluatedProperties.json", fixture_unevaluatedProperties())
+}
+
+test "draft201909_core_uniqueItems" {
+    assert_suite_file(Draft.Draft201909, 0u8, "uniqueItems.json", fixture_uniqueItems())
+}
+
+test "draft201909_core_vocabulary" {
+    assert_suite_file(Draft.Draft201909, 0u8, "vocabulary.json", fixture_vocabulary())
+}

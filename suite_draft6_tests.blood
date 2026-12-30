@@ -1,0 +1,181 @@
+namespace jsonschema
+
+test "draft6_core_additionalProperties" {
+    assert_suite_file(Draft.Draft6, 0u8, "additionalProperties.json", fixture_additionalProperties())
+}
+
+test "draft6_core_allOf" {
+    assert_suite_file(Draft.Draft6, 0u8, "allOf.json", fixture_allOf())
+}
+
+test "draft6_core_anchor_legacy" {
+    assert_suite_file(Draft.Draft6, 0u8, "anchor-legacy.json", fixture_anchor_legacy())
+}
+
+test "draft6_core_anyOf" {
+    assert_suite_file(Draft.Draft6, 0u8, "anyOf.json", fixture_anyOf())
+}
+
+test "draft6_core_boolean_schema" {
+    assert_suite_file(Draft.Draft6, 0u8, "boolean_schema.json", fixture_boolean_schema())
+}
+
+test "draft6_core_const" {
+    assert_suite_file(Draft.Draft6, 0u8, "const.json", fixture_const())
+}
+
+test "draft6_core_contains" {
+    assert_suite_file(Draft.Draft6, 0u8, "contains.json", fixture_contains())
+}
+
+test "draft6_core_default" {
+    assert_suite_file(Draft.Draft6, 0u8, "default.json", fixture_default())
+}
+
+test "draft6_core_dependentRequired" {
+    assert_suite_file(Draft.Draft6, 0u8, "dependentRequired.json", fixture_dependentRequired())
+}
+
+test "draft6_core_dependentSchemas" {
+    assert_suite_file(Draft.Draft6, 0u8, "dependentSchemas.json", fixture_dependentSchemas())
+}
+
+test "draft6_core_enum" {
+    assert_suite_file(Draft.Draft6, 0u8, "enum.json", fixture_enum())
+}
+
+test "draft6_core_format_date_time" {
+    assert_suite_file(Draft.Draft6, 0u8, "format-date-time.json", fixture_format_date_time())
+}
+
+test "draft6_core_format_email" {
+    assert_suite_file(Draft.Draft6, 0u8, "format-email.json", fixture_format_email())
+}
+
+test "draft6_core_format_hostname" {
+    assert_suite_file(Draft.Draft6, 0u8, "format-hostname.json", fixture_format_hostname())
+}
+
+test "draft6_core_format_ipv4" {
+    assert_suite_file(Draft.Draft6, 0u8, "format-ipv4.json", fixture_format_ipv4())
+}
+
+test "draft6_core_format_ipv6" {
+    assert_suite_file(Draft.Draft6, 0u8, "format-ipv6.json", fixture_format_ipv6())
+}
+
+test "draft6_core_format_json_pointer" {
+    assert_suite_file(Draft.Draft6, 0u8, "format-json-pointer.json", fixture_format_json_pointer())
+}
+
+test "draft6_core_format_unknown" {
+    assert_suite_file(Draft.Draft6, 0u8, "format-unknown.json", fixture_format_unknown())
+}
+
+test "draft6_core_format_uri_reference" {
+    assert_suite_file(Draft.Draft6, 0u8, "format-uri-reference.json", fixture_format_uri_reference())
+}
+
+test "draft6_core_format_uri_template" {
+    assert_suite_file(Draft.Draft6, 0u8, "format-uri-template.json", fixture_format_uri_template())
+}
+
+test "draft6_core_format_uri" {
+    assert_suite_file(Draft.Draft6, 0u8, "format-uri.json", fixture_format_uri())
+}
+
+test "draft6_core_id_legacy" {
+    assert_suite_file(Draft.Draft6, 0u8, "id-legacy.json", fixture_id_legacy())
+}
+
+test "draft6_core_id" {
+    assert_suite_file(Draft.Draft6, 0u8, "id.json", fixture_id())
+}
+
+test "draft6_core_infinite_loop_detection_legacy" {
+    assert_suite_file(Draft.Draft6, 0u8, "infinite-loop-detection-legacy.json", fixture_infinite_loop_detection_legacy())
+}
+
+test "draft6_core_items" {
+    assert_suite_file(Draft.Draft6, 0u8, "items.json", fixture_items())
+}
+
+test "draft6_core_maxItems" {
+    assert_suite_file(Draft.Draft6, 0u8, "maxItems.json", fixture_maxItems())
+}
+
+test "draft6_core_maxLength" {
+    assert_suite_file(Draft.Draft6, 0u8, "maxLength.json", fixture_maxLength())
+}
+
+test "draft6_core_maxProperties" {
+    assert_suite_file(Draft.Draft6, 0u8, "maxProperties.json", fixture_maxProperties())
+}
+
+test "draft6_core_maximum" {
+    assert_suite_file(Draft.Draft6, 0u8, "maximum.json", fixture_maximum())
+}
+
+test "draft6_core_minItems" {
+    assert_suite_file(Draft.Draft6, 0u8, "minItems.json", fixture_minItems())
+}
+
+test "draft6_core_minLength" {
+    assert_suite_file(Draft.Draft6, 0u8, "minLength.json", fixture_minLength())
+}
+
+test "draft6_core_minProperties" {
+    assert_suite_file(Draft.Draft6, 0u8, "minProperties.json", fixture_minProperties())
+}
+
+test "draft6_core_minimum" {
+    assert_suite_file(Draft.Draft6, 0u8, "minimum.json", fixture_minimum())
+}
+
+test "draft6_core_multipleOf" {
+    assert_suite_file(Draft.Draft6, 0u8, "multipleOf.json", fixture_multipleOf())
+}
+
+test "draft6_core_not" {
+    assert_suite_file(Draft.Draft6, 0u8, "not.json", fixture_not())
+}
+
+test "draft6_core_oneOf" {
+    assert_suite_file(Draft.Draft6, 0u8, "oneOf.json", fixture_oneOf())
+}
+
+test "draft6_core_pattern" {
+    assert_suite_file(Draft.Draft6, 0u8, "pattern.json", fixture_pattern())
+}
+
+test "draft6_core_patternProperties" {
+    assert_suite_file(Draft.Draft6, 0u8, "patternProperties.json", fixture_patternProperties())
+}
+
+test "draft6_core_properties" {
+    assert_suite_file(Draft.Draft6, 0u8, "properties.json", fixture_properties())
+}
+
+test "draft6_core_propertyNames" {
+    assert_suite_file(Draft.Draft6, 0u8, "propertyNames.json", fixture_propertyNames())
+}
+
+test "draft6_core_ref_legacy" {
+    assert_suite_file(Draft.Draft6, 0u8, "ref-legacy.json", fixture_ref_legacy())
+}
+
+test "draft6_core_ref" {
+    assert_suite_file(Draft.Draft6, 0u8, "ref.json", fixture_ref())
+}
+
+test "draft6_core_required" {
+    assert_suite_file(Draft.Draft6, 0u8, "required.json", fixture_required())
+}
+
+test "draft6_core_type" {
+    assert_suite_file(Draft.Draft6, 0u8, "type.json", fixture_type())
+}
+
+test "draft6_core_uniqueItems" {
+    assert_suite_file(Draft.Draft6, 0u8, "uniqueItems.json", fixture_uniqueItems())
+}

@@ -1,0 +1,223 @@
+namespace jsonschema
+
+/// Stateless custom `SchemaResolver` layer used to verify the effect service on the BIR VM.
+priv layer TestRemoteResolver: SchemaResolver {
+    fn resolve(uri: str) -> Option<std.json.Value> {
+        if uri == "https://example.test/schemas/positive-int.json" {
+            try { .Some(std.json.Value.parse(r#"{"type": "integer", "minimum": 1}"#)?) } catch {
+                std.json.Bad { .. } => .None,
+            }
+        } else if uri == "https://example.test/schemas/address.json" {
+            try {
+                .Some(std.json.Value.parse(
+                    r#"{"type": "object", "required": ["city", "zip"], "properties": {"city": {"type": "string"}, "zip": {"type": "string", "pattern": "^[0-9]{5}$"}}}"#,
+                )?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+        } else {
+            .None
+        }
+    }
+}
+
+test "api auto-detects all 5 drafts from $schema" {
+    let v4 = validator_for_str(r#"{"$schema": "http://json-schema.org/draft-04/schema#", "type": "number", "maximum": 10, "exclusiveMaximum": true}"#)?
+    assert v4.draft == .Draft4
+    assert v4.is_valid_str("9")?
+    assert !v4.is_valid_str("10")?
+
+    let v6 = validator_for_str(r#"{"$schema": "http://json-schema.org/draft-06/schema#", "exclusiveMaximum": 10}"#)?
+    assert v6.draft == .Draft6
+    assert v6.is_valid_str("9.99")?
+    assert !v6.is_valid_str("10")?
+
+    let v7 = validator_for_str(r#"{"$schema": "http://json-schema.org/draft-07/schema#", "if": {"type": "integer"}, "then": {"minimum": 5}, "else": {"type": "string"}}"#)?
+    assert v7.draft == .Draft7
+    assert v7.is_valid_str("10")?
+    assert !v7.is_valid_str("2")?
+    assert v7.is_valid_str(r#""ok""#)?
+
+    let v2019 = validator_for_str(r#"{"$schema": "https://json-schema.org/draft/2019-09/schema", "type": "array", "contains": {"type": "integer"}, "minContains": 2}"#)?
+    assert v2019.draft == .Draft201909
+    assert v2019.is_valid_str("[1, 2]")?
+    assert !v2019.is_valid_str("[1]")?
+
+    let v2020 = validator_for_str(r#"{"$schema": "https://json-schema.org/draft/2020-12/schema", "prefixItems": [{"type": "string"}], "items": {"type": "integer"}}"#)?
+    assert v2020.draft == .Draft202012
+    assert v2020.is_valid_str(r#"["a", 1, 2]"#)?
+    assert !v2020.is_valid_str(r#"["a", "b"]"#)?
+}
+
+test "api validate first error and iter_errors all errors with RFC 6901 paths" {
+    let schema_json = r#"{
+        "type": "object",
+        "required": ["id", "email"],
+        "properties": {
+            "id": {"type": "integer", "minimum": 1},
+            "a/b~c": {"type": "string", "minLength": 3},
+            "tags": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
+        }
+    }"#
+    let v = validator_for_str(schema_json)?
+
+    let bad_instance = r#"{"id": 0, "a/b~c": "💩", "tags": ["x", "x", 99]}"#
+    assert !v.is_valid_str(bad_instance)?
+
+    // `validate` stops at the first error
+    let first_err: Option<ValidationError> = try {
+        v.validate_str(bad_instance)?
+        .None
+    } catch {
+        ValidationError { instance_path, schema_path, keyword, message } =>
+            .Some(ValidationError { instance_path, schema_path, keyword, message }),
+        CompileError.InvalidJson { .. } | CompileError.InvalidSchema { .. }
+            | CompileError.InvalidRegex { .. } | CompileError.UnresolvableRef { .. }
+            | CompileError.UnknownDraft { .. } => .None,
+    }
+    assert first_err.is_some()
+
+    // `iter_errors` collects every error with escaped RFC 6901 JSON Pointers
+    let errs = v.iter_errors_str(bad_instance)?
+    assert errs.len() == 5
+
+    let has_missing_email = false
+    let has_id_min = false
+    let has_escaped_prop = false
+    let has_unique = false
+    let has_item_type = false
+    for i in 0..errs.len() {
+        let e = errs[i]
+        if e.keyword == "required" && e.instance_path == "" {
+            has_missing_email = true
+        } else if e.keyword == "minimum" && e.instance_path == "/id" && e.schema_path == "#/properties/id/minimum" {
+            has_id_min = true
+        } else if e.keyword == "minLength" && e.instance_path == "/a~1b~0c" && e.schema_path == "#/properties/a~1b~0c/minLength" {
+            has_escaped_prop = true
+        } else if e.keyword == "uniqueItems" && e.instance_path == "/tags" {
+            has_unique = true
+        } else if e.keyword == "type" && e.instance_path == "/tags/2" {
+            has_item_type = true
+        }
+    }
+    assert has_missing_email
+    assert has_id_min
+    assert has_escaped_prop
+    assert has_unique
+    assert has_item_type
+}
+
+test "api service SchemaResolver custom layer resolves external refs" {
+    let root_schema = std.json.Value.parse(r#"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["count", "addr"],
+        "properties": {
+            "count": {"$ref": "https://example.test/schemas/positive-int.json"},
+            "addr": {"$ref": "https://example.test/schemas/address.json"}
+        }
+    }"#)?
+    let v = provide { TestRemoteResolver } {
+        options().build_with_resolver(root_schema)?
+    }
+    assert v.is_valid_str(r#"{"count": 3, "addr": {"city": "SP", "zip": "01001"}}"#)?
+    assert !v.is_valid_str(r#"{"count": 0, "addr": {"city": "SP", "zip": "01001"}}"#)?
+    assert !v.is_valid_str(r#"{"count": 3, "addr": {"city": "SP", "zip": "ABCDE"}}"#)?
+}
+
+test "api Options.with_resource in-memory registry" {
+    let sub = std.json.Value.parse(r#"{"type": "string", "minLength": 2}"#)?
+    let root = std.json.Value.parse(r#"{"$ref": "https://local.test/nonempty.json"}"#)?
+    let v = options()
+        .with_draft(.Draft202012)
+        .with_resource("https://local.test/nonempty.json", move sub)
+        .build(root)?
+    assert v.is_valid_str(r#""hi""#)?
+    assert !v.is_valid_str(r#""a""#)?
+}
+
+test "api unicode codepoints and exact decimal arithmetic" {
+    // 💩 is 1 Unicode scalar (4 UTF-8 bytes), café is 4 scalars (5 UTF-8 bytes)
+    let v_len = validator_for_str(r#"{"type": "string", "minLength": 1, "maxLength": 1}"#)?
+    assert v_len.is_valid_str(r#""💩""#)?
+    assert !v_len.is_valid_str(r#""💩💩""#)?
+
+    // Exact decimal multipleOf and large integers without float drift
+    let v_mul = validator_for_str(r#"{"multipleOf": 0.0001}"#)?
+    assert v_mul.is_valid_str("0.0075")?
+    assert !v_mul.is_valid_str("0.00751")?
+
+    let v_big = validator_for_str(r#"{"type": "number", "multipleOf": 0.5}"#)?
+    assert v_big.is_valid_str("1e308")?
+
+    // Structural numeric equality: 1 == 1.0 == 1e0, -0 == 0, but 1 != true
+    let v_uniq = validator_for_str(r#"{"uniqueItems": true}"#)?
+    assert !v_uniq.is_valid_str("[1, 1.0]")?
+    assert !v_uniq.is_valid_str("[0, -0.0]")?
+    assert v_uniq.is_valid_str("[1, true, \"1\"]")?
+}
+
+test "api compile errors on invalid regex, unresolvable ref, and invalid schema" {
+    let bad_re = try {
+        let _ = validator_for_str(r#"{"pattern": "[z-a]"}"#)?
+        false
+    } catch {
+        CompileError.InvalidRegex { .. } => true,
+        CompileError.InvalidSchema { .. } | CompileError.UnresolvableRef { .. }
+            | CompileError.UnknownDraft { .. } | CompileError.InvalidJson { .. } => false,
+    }
+    assert bad_re
+
+    let bad_ref = try {
+        let _ = validator_for_str(r#"{"$ref": "https://missing.test/none.json"}"#)?
+        false
+    } catch {
+        CompileError.UnresolvableRef { .. } => true,
+        CompileError.InvalidSchema { .. } | CompileError.InvalidRegex { .. }
+            | CompileError.UnknownDraft { .. } | CompileError.InvalidJson { .. } => false,
+    }
+    assert bad_ref
+
+    let bad_type = try {
+        let _ = validator_for_str(r#"{"type": "not-a-json-type"}"#)?
+        false
+    } catch {
+        CompileError.InvalidSchema { .. } => true,
+        CompileError.InvalidRegex { .. } | CompileError.UnresolvableRef { .. }
+            | CompileError.UnknownDraft { .. } | CompileError.InvalidJson { .. } => false,
+    }
+    assert bad_type
+
+    let bad_json = try {
+        let _ = validator_for_str("{not json")?
+        false
+    } catch {
+        CompileError.InvalidJson { .. } => true,
+        CompileError.InvalidSchema { .. } | CompileError.InvalidRegex { .. }
+            | CompileError.UnresolvableRef { .. } | CompileError.UnknownDraft { .. } => false,
+    }
+    assert bad_json
+}
+
+test "api draft-specific hostname format rules (Draft 4 vs Draft 2020-12)" {
+    let s = std.json.Value.parse(r#"{"format": "hostname"}"#)?
+    let v4 = options().with_draft(.Draft4).should_validate_formats(true).build(s)?
+    let v2020 = options().with_draft(.Draft202012).should_validate_formats(true).build(s)?
+    // RFC 1034 allows "--" at positions 3-4; RFC 5891 IDNA reserves it for A-labels
+    assert v4.is_valid_str(r#""ab--cd.example""#)?
+    assert !v2020.is_valid_str(r#""ab--cd.example""#)?
+    assert v2020.is_valid_str(r#""xn--9n2bp8q.xn--9t4b11yi5a""#)?
+}
+
+test "api top-level convenience functions and ValidationError.format_text" {
+    let s = std.json.Value.parse(r#"{"type": "integer", "minimum": 10}"#)?
+    let ok_val = std.json.Value.from_i64(42)
+    let bad_val = std.json.Value.from_i64(5)
+    assert is_valid(s, ok_val)?
+    assert !is_valid(s, bad_val)?
+    validate(s, ok_val)?
+    let errs = iter_errors(s, bad_val)?
+    assert errs.len() == 1
+    let txt = errs[0].format_text()
+    assert txt.contains("minimum")
+}

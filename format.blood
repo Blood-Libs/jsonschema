@@ -1,0 +1,1036 @@
+namespace jsonschema
+
+/// Evaluates JSON Schema `format` assertion for string values under `draft`.
+/// Unknown format names return `true` per JSON Schema specification.
+pub fn check_format_for_draft(draft: Draft, format_name: str, value: str) -> bool {
+    if format_name == "email" {
+        is_valid_email(value)
+    } else if format_name == "idn-email" {
+        is_valid_idn_email(value)
+    } else if format_name == "hostname" {
+        if draft is .Draft4 | .Draft6 {
+            is_valid_hostname_rfc1034(value)
+        } else {
+            is_valid_hostname(value)
+        }
+    } else if format_name == "ipv4" {
+        is_valid_ipv4(value)
+    } else if format_name == "ipv6" {
+        is_valid_ipv6(value)
+    } else if format_name == "uri" {
+        is_valid_uri(value)
+    } else if format_name == "uri-reference" {
+        is_valid_uri_reference(value)
+    } else if format_name == "iri" {
+        is_valid_iri(value)
+    } else if format_name == "iri-reference" {
+        is_valid_iri_reference(value)
+    } else if format_name == "uri-template" {
+        is_valid_uri_template(value)
+    } else if format_name == "uuid" {
+        is_valid_uuid(value)
+    } else if format_name == "date" {
+        is_valid_date(value)
+    } else if format_name == "time" {
+        is_valid_time(value)
+    } else if format_name == "date-time" {
+        is_valid_date_time(value)
+    } else if format_name == "duration" {
+        is_valid_duration(value)
+    } else if format_name == "json-pointer" {
+        is_valid_json_pointer(value)
+    } else if format_name == "relative-json-pointer" {
+        is_valid_relative_json_pointer(value)
+    } else if format_name == "regex" {
+        is_valid_ecma_regex(value)
+    } else {
+        true
+    }
+}
+
+/// Evaluates JSON Schema `format` assertion using Draft 2020-12 rules.
+pub fn check_format(format_name: str, value: str) -> bool {
+    check_format_for_draft(.Draft202012, format_name, value)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn is_ascii_alnum(b: u8) -> bool { is_ascii_alpha(b) || is_ascii_digit(b) }
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn parse_2digits(b: [u8], pos: u64) -> Option<u32> {
+    if pos + 2 > b.len { return .None }
+    let d0 = b[pos]
+    let d1 = b[pos + 1]
+    if !is_ascii_digit(d0) || !is_ascii_digit(d1) { return .None }
+    .Some((d0 - '0').to_u32() * 10u32 + (d1 - '0').to_u32())
+}
+
+priv fn parse_4digits(b: [u8], pos: u64) -> Option<i32> {
+    if pos + 4 > b.len { return .None }
+    let acc: i32 = 0
+    for k in 0..4 {
+        let d = b[pos + k]
+        if !is_ascii_digit(d) { return .None }
+        acc = acc * 10i32 + (d - '0').to_i32()
+    }
+    .Some(acc)
+}
+
+/// Validates RFC 3339 `full-date` (`YYYY-MM-DD`).
+pub fn is_valid_date(s: str) -> bool {
+    let b: [u8] = s
+    if b.len != 10 { return false }
+    if b[4] != '-' || b[7] != '-' { return false }
+    let year = match parse_4digits(b, 0) { .Some(v) => v, .None => return false }
+    let month = match parse_2digits(b, 5) { .Some(v) => v, .None => return false }
+    let day = match parse_2digits(b, 8) { .Some(v) => v, .None => return false }
+    if month < 1 || month > 12 || day < 1 { return false }
+    let max_day: u32 = if month == 2 {
+        if std.time.is_leap(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+    day <= max_day
+}
+
+/// Validates RFC 3339 `full-time` (`HH:MM:SS[.frac](Z|z|[+-]HH:MM)`), including UTC-normalized leap seconds.
+pub fn is_valid_time(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len
+    if n < 9 { return false }
+    if b[2] != ':' || b[5] != ':' { return false }
+    let hour = match parse_2digits(b, 0) { .Some(v) => v, .None => return false }
+    let min = match parse_2digits(b, 3) { .Some(v) => v, .None => return false }
+    let sec = match parse_2digits(b, 6) { .Some(v) => v, .None => return false }
+    if hour > 23 || min > 59 || sec > 60 { return false }
+    let i: u64 = 8
+    if i < n && b[i] == '.' {
+        i += 1
+        let fstart = i
+        while i < n && is_ascii_digit(b[i]) { i += 1 }
+        if i == fstart { return false }
+    }
+    if i >= n { return false }
+    let offset_minutes: i32 = 0
+    if b[i] == 'Z' || b[i] == 'z' {
+        if i + 1 != n { return false }
+        offset_minutes = 0
+    } else if b[i] == '+' || b[i] == '-' {
+        let neg = b[i] == '-'
+        if i + 6 != n || b[i + 3] != ':' { return false }
+        let oh = match parse_2digits(b, i + 1) { .Some(v) => v, .None => return false }
+        let om = match parse_2digits(b, i + 4) { .Some(v) => v, .None => return false }
+        if oh > 23 || om > 59 { return false }
+        let tot = oh.to_i32() * 60i32 + om.to_i32()
+        offset_minutes = if neg { 0i32 - tot } else { tot }
+    } else {
+        return false
+    }
+    if sec == 60 {
+        // RFC 3339 leap second is only valid at 23:59:60 UTC.
+        let local_min = hour.to_i32() * 60i32 + min.to_i32()
+        let utc_min = (local_min - offset_minutes) % 1440i32
+        let norm_utc = if utc_min < 0i32 { utc_min + 1440i32 } else { utc_min }
+        if norm_utc != 23i32 * 60i32 + 59i32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates RFC 3339 `date-time` (`full-date ("T" / "t") full-time`).
+pub fn is_valid_date_time(s: str) -> bool {
+    let b: [u8] = s
+    if b.len < 20 { return false }
+    let sep = b[10]
+    if sep != 'T' && sep != 't' { return false }
+    is_valid_date(s[0..10]) && is_valid_time(s[11..b.len])
+}
+
+/// Validates RFC 3339 Appendix A / ISO 8601 `duration`.
+pub fn is_valid_duration(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len
+    if n < 3 || b[0] != 'P' { return false }
+    let i: u64 = 1
+    // Week duration: P<digits>W (cannot mix with other components)
+    let start_digits = i
+    while i < n && is_ascii_digit(b[i]) { i += 1 }
+    if i > start_digits && i < n && b[i] == 'W' {
+        return i + 1 == n
+    }
+    // Reset and parse dur-date / dur-time per RFC 3339 Appendix A:
+    // dur-year = 1*DIGIT "Y" [dur-month] ; dur-month = 1*DIGIT "M" [dur-day]
+    // dur-hour = 1*DIGIT "H" [dur-minute] ; dur-minute = 1*DIGIT "M" [dur-second]
+    i = 1
+    let in_time = false
+    let has_any = false
+    let last_date_rank: u8 = 0
+    let last_time_rank: u8 = 0
+    while i < n {
+        if b[i] == 'T' {
+            if in_time { return false }
+            in_time = true
+            i += 1
+            if i >= n { return false } // 'T' must be followed by at least one time component
+            continue
+        }
+        let dstart = i
+        while i < n && is_ascii_digit(b[i]) { i += 1 }
+        if i == dstart || i >= n { return false }
+        let unit = b[i]
+        i += 1
+        if !in_time {
+            let rank: u8 = if unit == 'Y' { 1u8 }
+                else if unit == 'M' { 2u8 }
+                else if unit == 'D' { 3u8 }
+                else { return false }
+            if rank <= last_date_rank { return false }
+            // RFC 3339 ABNF forbids skipping M between Y and D ("P1Y2D" is invalid).
+            if last_date_rank == 1u8 && rank == 3u8 { return false }
+            last_date_rank = rank
+            has_any = true
+        } else {
+            let rank: u8 = if unit == 'H' { 1u8 }
+                else if unit == 'M' { 2u8 }
+                else if unit == 'S' { 3u8 }
+                else { return false }
+            if rank <= last_time_rank { return false }
+            // RFC 3339 ABNF forbids skipping M between H and S ("PT1H2S" is invalid).
+            if last_time_rank == 1u8 && rank == 3u8 { return false }
+            last_time_rank = rank
+            has_any = true
+        }
+    }
+    has_any
+}
+
+/// Validates RFC 4122 / RFC 9562 UUID (`8-4-4-4-12` hex).
+pub fn is_valid_uuid(s: str) -> bool {
+    try {
+        let _ = std.Uuid.parse(s)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+/// Validates RFC 2673 dotted-quad IPv4 without leading zeros or whitespace.
+pub fn is_valid_ipv4(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len
+    if n < 7 || n > 15 { return false }
+    let octets: u64 = 0
+    let i: u64 = 0
+    while octets < 4 {
+        if i >= n { return false }
+        if !is_ascii_digit(b[i]) { return false }
+        let start = i
+        let val: u32 = 0
+        while i < n && is_ascii_digit(b[i]) {
+            if i - start >= 3 { return false }
+            val = val * 10u32 + (b[i] - '0').to_u32()
+            i += 1
+        }
+        if i - start > 1 && b[start] == '0' { return false }
+        if val > 255u32 { return false }
+        octets += 1
+        if octets < 4 {
+            if i >= n || b[i] != '.' { return false }
+            i += 1
+        }
+    }
+    i == n
+}
+
+/// Validates RFC 4291 IPv6 address literal (no brackets, no zone ID).
+pub fn is_valid_ipv6(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len
+    if n < 2 || n > 45 { return false }
+    let i: u64 = 0
+    let groups: u64 = 0
+    let has_compress = false
+    if b[0] == ':' {
+        if n < 2 || b[1] != ':' { return false }
+        has_compress = true
+        i = 2
+        if i == n { return true } // "::"
+        if b[i] == ':' { return false }
+    }
+    while i < n {
+        let scan = i
+        let saw_dot = false
+        while scan < n && b[scan] != ':' {
+            if b[scan] == '.' { saw_dot = true; break }
+            scan += 1
+        }
+        if saw_dot {
+            if !is_valid_ipv4(s[i..n]) { return false }
+            groups += 2
+            i = n
+            break
+        }
+        let gstart = i
+        while i < n && is_ascii_hex(b[i]) { i += 1 }
+        let glen = i - gstart
+        if glen == 0 || glen > 4 { return false }
+        groups += 1
+        if groups > 8 { return false }
+        if i == n { break }
+        if b[i] != ':' { return false }
+        i += 1
+        if i == n { return false }
+        if b[i] == ':' {
+            if has_compress { return false }
+            has_compress = true
+            i += 1
+            if i == n { break }
+            if b[i] == ':' { return false }
+        }
+    }
+    if has_compress {
+        groups <= 7
+    } else {
+        groups == 8
+    }
+}
+
+/// Validates RFC 1034 / RFC 1123 ASCII hostname without IDNA A-label rules (Draft 4 / Draft 6).
+pub fn is_valid_hostname_rfc1034(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len
+    if n == 0 || n > 253 { return false }
+    if b[0] == '.' || b[n - 1] == '.' { return false }
+    let i: u64 = 0
+    while i < n {
+        let lstart = i
+        while i < n && b[i] != '.' {
+            let c = b[i]
+            if !is_ascii_alnum(c) && c != '-' { return false }
+            i += 1
+        }
+        let llen = i - lstart
+        if llen == 0 || llen > 63 { return false }
+        if b[lstart] == '-' || b[i - 1] == '-' { return false }
+        if i < n { i += 1 }
+    }
+    true
+}
+
+// --- RFC 3492 Punycode decoder + RFC 5891/5892 IDNA A-label validation ---
+
+priv const PUNY_BASE: u32 = 36u32
+priv const PUNY_TMIN: u32 = 1u32
+priv const PUNY_TMAX: u32 = 26u32
+priv const PUNY_SKEW: u32 = 38u32
+priv const PUNY_DAMP: u32 = 700u32
+
+priv fn puny_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32() + 26u32)
+    } else if b >= 'A' && b <= 'Z' {
+        .Some((b - 'A').to_u32())
+    } else if b >= 'a' && b <= 'z' {
+        .Some((b - 'a').to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn puny_adapt(delta0: u32, count: u32, first: bool) -> u32 {
+    let d = if first { delta0 / PUNY_DAMP } else { delta0 / 2u32 }
+    d += d / count
+    let k: u32 = 0u32
+    let thresh: u32 = ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) / 2u32
+    while d > thresh {
+        d /= PUNY_BASE - PUNY_TMIN
+        k += PUNY_BASE
+    }
+    k + ((PUNY_BASE - PUNY_TMIN + 1u32) * d) / (d + PUNY_SKEW)
+}
+
+/// Decodes a Punycode payload (after `xn--`) into Unicode scalar code points per RFC 3492 §6.2.
+priv fn decode_punycode(payload: [u8]) -> Option<Vec<u32>> {
+    let n = payload.len
+    let delim_pos: Option<u64> = .None
+    for i in 0..n {
+        if payload[i] == '-' { delim_pos = .Some(i) }
+    }
+    let output: Vec<u32> = Vec.new<u32>()
+    let enc_start: u64 = 0
+    if delim_pos is .Some(dp) && dp > 0 {
+        for i in 0..dp {
+            if payload[i] >= 0x80u8 { return .None }
+            output.push(payload[i].to_u32())
+        }
+        enc_start = dp + 1
+    }
+
+    let cp: u32 = 128u32
+    let idx: u32 = 0u32
+    let bias: u32 = 72u32
+    let pos = enc_start
+
+    while pos < n {
+        let prev = idx
+        let weight: u32 = 1u32
+        let k: u32 = PUNY_BASE
+        while true {
+            if pos >= n { return .None }
+            let dig = match puny_digit(payload[pos]) { .Some(v) => v, .None => return .None }
+            pos += 1
+            let prod = try { dig.checked_mul(weight)? } catch { std.Overflow {} => return .None }
+            let next_idx = try { idx.checked_add(prod)? } catch { std.Overflow {} => return .None }
+            idx = next_idx
+            let t: u32 = if k <= bias {
+                PUNY_TMIN
+            } else if k >= bias + PUNY_TMAX {
+                PUNY_TMAX
+            } else {
+                k - bias
+            }
+            if dig < t { break }
+            weight = try { weight.checked_mul(PUNY_BASE - t)? } catch { std.Overflow {} => return .None }
+            k += PUNY_BASE
+        }
+        let count: u32 = output.len().to_u32() + 1u32
+        bias = puny_adapt(idx - prev, count, prev == 0u32)
+        cp = try { cp.checked_add(idx / count)? } catch { std.Overflow {} => return .None }
+        if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) { return .None }
+        idx %= count
+        // Insert `cp` at position `idx`
+        let ins_pos = idx.to_u64()
+        output.push(0u32)
+        let j = output.len() - 1
+        while j > ins_pos {
+            output[j] = output[j - 1]
+            j -= 1
+        }
+        output[ins_pos] = cp
+        idx += 1u32
+    }
+    .Some(move output)
+}
+
+priv fn ucd_contains(ranges: [regex.Chars], cp: u32) -> bool {
+    let target = cp.to_u64()
+    let lo: u64 = 0
+    let hi: u64 = ranges.len
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let r = ranges[mid]
+        if target < r.lo {
+            hi = mid
+        } else if target >= r.hi {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_virama(cp: u32) -> bool {
+    cp == 0x094du32 || cp == 0x09cdu32 || cp == 0x0a4du32 || cp == 0x0acdu32
+        || cp == 0x0b4du32 || cp == 0x0bcdu32 || cp == 0x0c4du32 || cp == 0x0ccdu32
+        || cp == 0x0d4du32 || cp == 0x0dcau32 || cp == 0x0e3au32 || cp == 0x0f84u32
+        || cp == 0x1039u32 || cp == 0x1714u32 || cp == 0x1734u32 || cp == 0x17d2u32
+        || cp == 0x1a60u32 || cp == 0x1b44u32 || cp == 0x1baau32 || cp == 0x1bf2u32
+        || cp == 0x1bf3u32 || cp == 0x2d7fu32 || cp == 0xa806u32 || cp == 0xa8c4u32
+        || cp == 0xa953u32 || cp == 0xabedu32 || cp == 0x10a3fu32 || cp == 0x11046u32
+        || cp == 0x1107fu32 || cp == 0x110b9u32 || cp == 0x11133u32 || cp == 0x111c0u32
+        || cp == 0x11235u32 || cp == 0x112eau32 || cp == 0x1134du32 || cp == 0x11442u32
+        || cp == 0x114c2u32 || cp == 0x115bfu32 || cp == 0x1163fu32 || cp == 0x116b6u32
+        || cp == 0x1172bu32 || cp == 0x11839u32 || cp == 0x119e0u32 || cp == 0x11a34u32
+        || cp == 0x11a47u32 || cp == 0x11a99u32 || cp == 0x11c3fu32 || cp == 0x11d44u32
+        || cp == 0x11d45u32 || cp == 0x11d97u32
+}
+
+priv fn is_idna_disallowed_exception(cp: u32) -> bool {
+    cp == 0x0640u32 || cp == 0x07fau32 || cp == 0x302eu32 || cp == 0x302fu32
+        || (cp >= 0x3031u32 && cp <= 0x3035u32) || cp == 0x303bu32
+}
+
+priv fn is_idna_pvalid_exception(cp: u32) -> bool {
+    cp == 0x200cu32 || cp == 0x200du32 || cp == 0x00b7u32 || cp == 0x0375u32
+        || cp == 0x05f3u32 || cp == 0x05f4u32 || cp == 0x06fdu32 || cp == 0x06feu32
+        || cp == 0x0f0bu32 || cp == 0x3007u32 || cp == 0x30fbu32
+}
+
+/// Validates a decoded IDNA U-label per RFC 5891 §4.2 and RFC 5892 Appendix A.
+priv fn validate_idna_u_label(cps: [u32]) -> bool {
+    let n = cps.len
+    if n == 0 { return false }
+    // RFC 5891 §4.2.3.1: no "--" at 3rd and 4th positions
+    if n >= 4 && cps[2] == 45u32 && cps[3] == 45u32 { return false }
+
+    let marks_buf = regex.ucd.general_ranges("M")
+    let marks = marks_buf.view_of()
+    // RFC 5891 §4.2.3.2: cannot start with combining mark (Mc, Mn, Me)
+    if ucd_contains(marks, cps[0]) { return false }
+
+    let letters_buf = regex.ucd.general_ranges("L")
+    let letters = letters_buf.view_of()
+    let mn_buf = regex.ucd.general_ranges("Mn")
+    let mn = mn_buf.view_of()
+    let mc_buf = regex.ucd.general_ranges("Mc")
+    let mc = mc_buf.view_of()
+    let nd_buf = regex.ucd.general_ranges("Nd")
+    let nd = nd_buf.view_of()
+
+    let has_katakana_dot = false
+    let has_cjk_kana = false
+    let has_arabic_indic = false
+    let has_ext_arabic_indic = false
+
+    for i in 0..n {
+        let c = cps[i]
+        // RFC 5892 A.2: ZERO WIDTH JOINER must be preceded by Virama
+        if c == 0x200du32 {
+            if i == 0 || !is_virama(cps[i - 1]) { return false }
+        } else if c == 0x00b7u32 {
+            // RFC 5892 A.3: MIDDLE DOT must be surrounded by 'l' (U+006C)
+            if i == 0 || i + 1 >= n || cps[i - 1] != 0x6cu32 || cps[i + 1] != 0x6cu32 { return false }
+        } else if c == 0x0375u32 {
+            // RFC 5892 A.4: Greek KERAIA must be followed by Greek (U+0370..U+03FF)
+            if i + 1 >= n || cps[i + 1] < 0x0370u32 || cps[i + 1] > 0x03ffu32 { return false }
+        } else if c == 0x05f3u32 || c == 0x05f4u32 {
+            // RFC 5892 A.5/A.6: Hebrew GERESH / GERSHAYIM must be preceded by Hebrew (U+0590..U+05FF)
+            if i == 0 || cps[i - 1] < 0x0590u32 || cps[i - 1] > 0x05ffu32 { return false }
+        } else if c == 0x30fbu32 {
+            has_katakana_dot = true
+        } else if (c >= 0x3040u32 && c <= 0x309fu32)
+            || (c >= 0x30a0u32 && c <= 0x30ffu32)
+            || (c >= 0x4e00u32 && c <= 0x9fffu32) {
+            has_cjk_kana = true
+        } else if c >= 0x0660u32 && c <= 0x0669u32 {
+            has_arabic_indic = true
+        } else if c >= 0x06f0u32 && c <= 0x06f9u32 {
+            has_ext_arabic_indic = true
+        }
+
+        if is_idna_disallowed_exception(c) { return false }
+        if c >= 0x80u32 && !is_idna_pvalid_exception(c) {
+            let pvalid = ucd_contains(letters, c)
+                || ucd_contains(mn, c)
+                || ucd_contains(mc, c)
+                || ucd_contains(nd, c)
+            if !pvalid { return false }
+        }
+    }
+
+    if has_katakana_dot && !has_cjk_kana { return false }
+    if has_arabic_indic && has_ext_arabic_indic { return false }
+    true
+}
+
+priv fn is_xn_prefix(label: [u8]) -> bool {
+    label.len >= 4
+        && (label[0] == 'x' || label[0] == 'X')
+        && (label[1] == 'n' || label[1] == 'N')
+        && label[2] == '-'
+        && label[3] == '-'
+}
+
+/// Validates RFC 1123 hostname with RFC 5891/5892 IDNA A-label (Punycode) rules (Draft 7+).
+pub fn is_valid_hostname(s: str) -> bool {
+    if !is_valid_hostname_rfc1034(s) { return false }
+    let b: [u8] = s
+    let n = b.len
+    let i: u64 = 0
+    while i < n {
+        let lstart = i
+        while i < n && b[i] != '.' { i += 1 }
+        let label = b[lstart..i]
+        let is_xn = is_xn_prefix(label)
+        if label.len >= 4 && label[2] == '-' && label[3] == '-' && !is_xn {
+            return false
+        }
+        if is_xn {
+            let decoded = match decode_punycode(label[4..label.len]) {
+                .Some(cps) => cps,
+                .None => return false,
+            }
+            if !validate_idna_u_label(decoded.view_of()) {
+                return false
+            }
+        }
+        if i < n { i += 1 }
+    }
+    true
+}
+
+priv fn is_atext(b: u8, allow_utf8: bool) -> bool {
+    if is_ascii_alnum(b) { return true }
+    if b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\''
+        || b == '*' || b == '+' || b == '-' || b == '/' || b == '=' || b == '?'
+        || b == '^' || b == '_' || b == '`' || b == '{' || b == '|' || b == '}'
+        || b == '~' {
+        return true
+    }
+    allow_utf8 && b >= 0x80u8
+}
+
+priv fn validate_email_impl(s: str, allow_utf8: bool) -> bool {
+    let b: [u8] = s
+    let n = b.len
+    if n < 3 || n > 254 { return false }
+    let at_pos: Option<u64> = .None
+    let in_quotes = false
+    let escaped = false
+    for i in 0..n {
+        let c = b[i]
+        if escaped {
+            escaped = false
+            continue
+        }
+        if c == '\\' && in_quotes {
+            escaped = true
+            continue
+        }
+        if c == '"' {
+            in_quotes = !in_quotes
+            continue
+        }
+        if c == '@' && !in_quotes {
+            at_pos = .Some(i)
+        }
+    }
+    let at = match at_pos { .Some(p) => p, .None => return false }
+    if at == 0 || at > 64 || at + 1 >= n { return false }
+
+    if b[0] == '"' {
+        if at < 2 || b[at - 1] != '"' { return false }
+        let i: u64 = 1
+        while i < at - 1 {
+            let c = b[i]
+            if c == '\\' {
+                if i + 1 >= at - 1 { return false }
+                let nxt = b[i + 1]
+                if nxt < 0x20u8 || nxt == 0x7fu8 { return false }
+                i += 2
+            } else if c == '"' || c < 0x20u8 || c == 0x7fu8 {
+                return false
+            } else if !allow_utf8 && c >= 0x80u8 {
+                return false
+            } else {
+                i += 1
+            }
+        }
+    } else {
+        if b[0] == '.' || b[at - 1] == '.' { return false }
+        let prev_dot = false
+        for i in 0..at {
+            let c = b[i]
+            if c == '.' {
+                if prev_dot { return false }
+                prev_dot = true
+            } else if is_atext(c, allow_utf8) {
+                prev_dot = false
+            } else {
+                return false
+            }
+        }
+    }
+
+    let dom = s[(at + 1)..n]
+    let db: [u8] = dom
+    if db.len == 0 { return false }
+    if db[0] == '[' {
+        if db.len < 3 || db[db.len - 1] != ']' { return false }
+        let inner = dom[1..(db.len - 1)]
+        if inner.starts_with("IPv6:") || inner.starts_with("ipv6:") {
+            return is_valid_ipv6(inner[5..inner.len()])
+        }
+        return is_valid_ipv4(inner)
+    }
+    if !allow_utf8 {
+        if db[db.len - 1] == '.' { return false }
+        return is_valid_hostname_rfc1034(dom)
+    }
+    if db.len > 253 || db[0] == '.' || db[db.len - 1] == '.' { return false }
+    let i: u64 = 0
+    while i < db.len {
+        let lstart = i
+        while i < db.len && db[i] != '.' {
+            let c = db[i]
+            if c < 0x80u8 {
+                if !is_ascii_alnum(c) && c != '-' { return false }
+            }
+            i += 1
+        }
+        let llen = i - lstart
+        if llen == 0 || llen > 63 { return false }
+        if db[lstart] == '-' || db[i - 1] == '-' { return false }
+        if i < db.len { i += 1 }
+    }
+    true
+}
+
+/// Validates RFC 5321/5322 ASCII email address.
+pub fn is_valid_email(s: str) -> bool {
+    validate_email_impl(s, false)
+}
+
+/// Validates RFC 6531 internationalized email address.
+pub fn is_valid_idn_email(s: str) -> bool {
+    validate_email_impl(s, true)
+}
+
+priv fn is_uri_unreserved(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+priv fn is_uri_sub_delim(b: u8) -> bool {
+    b == '!' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')'
+        || b == '*' || b == '+' || b == ',' || b == ';' || b == '='
+}
+
+priv fn is_uri_pchar_ascii(b: u8) -> bool {
+    is_uri_unreserved(b) || is_uri_sub_delim(b) || b == ':' || b == '@'
+}
+
+priv fn check_pct_at(b: [u8], pos: u64) -> bool {
+    pos + 2 < b.len && is_ascii_hex(b[pos + 1]) && is_ascii_hex(b[pos + 2])
+}
+
+/// RFC 3987 §2.2 `ucschar`.
+priv fn is_iri_ucschar(cp: u32) -> bool {
+    (cp >= 0x00a0u32 && cp <= 0xd7ffu32)
+        || (cp >= 0xf900u32 && cp <= 0xfdcfu32)
+        || (cp >= 0xfdf0u32 && cp <= 0xffefu32)
+        || (cp >= 0x10000u32 && cp <= 0x1fffdu32)
+        || (cp >= 0x20000u32 && cp <= 0x2fffdu32)
+        || (cp >= 0x30000u32 && cp <= 0x3fffdu32)
+        || (cp >= 0x40000u32 && cp <= 0x4fffdu32)
+        || (cp >= 0x50000u32 && cp <= 0x5fffdu32)
+        || (cp >= 0x60000u32 && cp <= 0x6fffdu32)
+        || (cp >= 0x70000u32 && cp <= 0x7fffdu32)
+        || (cp >= 0x80000u32 && cp <= 0x8fffdu32)
+        || (cp >= 0x90000u32 && cp <= 0x9fffdu32)
+        || (cp >= 0xa0000u32 && cp <= 0xafffdu32)
+        || (cp >= 0xb0000u32 && cp <= 0xbfffdu32)
+        || (cp >= 0xc0000u32 && cp <= 0xcfffdu32)
+        || (cp >= 0xd0000u32 && cp <= 0xdfffdu32)
+        || (cp >= 0xe1000u32 && cp <= 0xefffdu32)
+}
+
+/// RFC 3987 §2.2 `iprivate` (allowed only in `iquery`).
+priv fn is_iri_iprivate(cp: u32) -> bool {
+    (cp >= 0xe000u32 && cp <= 0xf8ffu32)
+        || (cp >= 0xf0000u32 && cp <= 0xffffdu32)
+        || (cp >= 0x100000u32 && cp <= 0x10fffdu32)
+}
+
+priv fn decode_utf8_fmt(b: [u8], pos: u64) -> Option<(u32, u64)> {
+    let b0 = b[pos]
+    if b0 < 0x80u8 { return .Some((b0.to_u32(), pos + 1)) }
+    if (b0 & 0xe0u8) == 0xc0u8 && pos + 1 < b.len {
+        let cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (b[pos + 1] & 0x3fu8).to_u32()
+        return .Some((cp, pos + 2))
+    }
+    if (b0 & 0xf0u8) == 0xe0u8 && pos + 2 < b.len {
+        let cp = ((b0 & 0x0fu8).to_u32() << 12u32)
+            | ((b[pos + 1] & 0x3fu8).to_u32() << 6u32)
+            | (b[pos + 2] & 0x3fu8).to_u32()
+        return .Some((cp, pos + 3))
+    }
+    if (b0 & 0xf8u8) == 0xf0u8 && pos + 3 < b.len {
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b[pos + 1] & 0x3fu8).to_u32() << 12u32)
+            | ((b[pos + 2] & 0x3fu8).to_u32() << 6u32)
+            | (b[pos + 3] & 0x3fu8).to_u32()
+        return .Some((cp, pos + 4))
+    }
+    .None
+}
+
+/// Validates RFC 3986 URI / URI-reference (and RFC 3987 IRI / IRI-reference when `allow_iri`).
+priv fn validate_rfc3986_impl(s: str, require_scheme: bool, allow_iri: bool) -> bool {
+    let b: [u8] = s
+    let n = b.len
+    if require_scheme && n == 0 { return false }
+    for k in 0..n {
+        let c = b[k]
+        if c <= 0x20u8 || c == 0x7fu8 || c == '\\' || c == '<' || c == '>'
+            || c == '"' || c == '{' || c == '}' || c == '|' || c == '^' || c == '`' {
+            return false
+        }
+        if !allow_iri && c >= 0x80u8 { return false }
+    }
+
+    let pos: u64 = 0
+    let has_scheme = false
+    if pos < n && is_ascii_alpha(b[pos]) {
+        let j = pos + 1
+        while j < n && (is_ascii_alnum(b[j]) || b[j] == '+' || b[j] == '-' || b[j] == '.') {
+            j += 1
+        }
+        if j < n && b[j] == ':' {
+            has_scheme = true
+            pos = j + 1
+        }
+    }
+    if require_scheme && !has_scheme { return false }
+
+    if pos + 1 < n && b[pos] == '/' && b[pos + 1] == '/' {
+        pos += 2
+        let auth_end = pos
+        while auth_end < n && b[auth_end] != '/' && b[auth_end] != '?' && b[auth_end] != '#' {
+            auth_end += 1
+        }
+        let host_start = pos
+        let at_idx: Option<u64> = .None
+        for k in pos..auth_end {
+            if b[k] == '@' {
+                if at_idx.is_some() { return false }
+                at_idx = .Some(k)
+            }
+        }
+        if at_idx is .Some(at) {
+            let ui = pos
+            while ui < at {
+                if b[ui] == '%' {
+                    if !check_pct_at(b, ui) { return false }
+                    ui += 3
+                } else if b[ui] >= 0x80u8 && allow_iri {
+                    let (cp, nxt) = match decode_utf8_fmt(b, ui) { .Some(p) => p, .None => return false }
+                    if !is_iri_ucschar(cp) { return false }
+                    ui = nxt
+                } else if is_uri_unreserved(b[ui]) || is_uri_sub_delim(b[ui]) || b[ui] == ':' {
+                    ui += 1
+                } else {
+                    return false
+                }
+            }
+            host_start = at + 1
+        }
+        if host_start < auth_end && b[host_start] == '[' {
+            let close = host_start + 1
+            while close < auth_end && b[close] != ']' { close += 1 }
+            if close >= auth_end { return false }
+            let inner = s[(host_start + 1)..close]
+            if inner.is_empty() { return false }
+            let first = inner.byte(0)
+            if first == 'v' || first == 'V' {
+                let ib: [u8] = inner
+                let dot: u64 = 1
+                while dot < ib.len && is_ascii_hex(ib[dot]) { dot += 1 }
+                if dot == 1 || dot >= ib.len || ib[dot] != '.' || dot + 1 >= ib.len { return false }
+                for k in (dot + 1)..ib.len {
+                    if !is_uri_unreserved(ib[k]) && !is_uri_sub_delim(ib[k]) && ib[k] != ':' {
+                        return false
+                    }
+                }
+            } else {
+                if !is_valid_ipv6(inner) { return false }
+            }
+            let after = close + 1
+            if after < auth_end {
+                if b[after] != ':' { return false }
+                for k in (after + 1)..auth_end {
+                    if !is_ascii_digit(b[k]) { return false }
+                }
+            }
+        } else {
+            let colon: Option<u64> = .None
+            for k in host_start..auth_end {
+                if b[k] == ':' {
+                    if colon.is_some() { return false }
+                    colon = .Some(k)
+                }
+            }
+            let host_end = match colon { .Some(c) => c, .None => auth_end }
+            let hi = host_start
+            while hi < host_end {
+                if b[hi] == '%' {
+                    if !check_pct_at(b, hi) { return false }
+                    hi += 3
+                } else if b[hi] >= 0x80u8 && allow_iri {
+                    let (cp, nxt) = match decode_utf8_fmt(b, hi) { .Some(p) => p, .None => return false }
+                    if !is_iri_ucschar(cp) { return false }
+                    hi = nxt
+                } else if is_uri_unreserved(b[hi]) || is_uri_sub_delim(b[hi]) {
+                    hi += 1
+                } else {
+                    return false
+                }
+            }
+            if colon is .Some(c) {
+                for k in (c + 1)..auth_end {
+                    if !is_ascii_digit(b[k]) { return false }
+                }
+            }
+        }
+        pos = auth_end
+    }
+
+    // Path (`ucschar` allowed for IRI, `iprivate` forbidden)
+    let path_start = pos
+    while pos < n && b[pos] != '?' && b[pos] != '#' {
+        if b[pos] == '%' {
+            if !check_pct_at(b, pos) { return false }
+            pos += 3
+        } else if b[pos] >= 0x80u8 && allow_iri {
+            let (cp, nxt) = match decode_utf8_fmt(b, pos) { .Some(p) => p, .None => return false }
+            if !is_iri_ucschar(cp) { return false }
+            pos = nxt
+        } else if is_uri_pchar_ascii(b[pos]) || b[pos] == '/' {
+            pos += 1
+        } else {
+            return false
+        }
+    }
+    if !has_scheme && path_start == 0 && pos > 0 && b[0] != '/' {
+        for k in 0..pos {
+            if b[k] == '/' { break }
+            if b[k] == ':' { return false }
+        }
+    }
+
+    // Optional query (`ucschar` OR `iprivate` allowed for IRI)
+    if pos < n && b[pos] == '?' {
+        pos += 1
+        while pos < n && b[pos] != '#' {
+            if b[pos] == '%' {
+                if !check_pct_at(b, pos) { return false }
+                pos += 3
+            } else if b[pos] >= 0x80u8 && allow_iri {
+                let (cp, nxt) = match decode_utf8_fmt(b, pos) { .Some(p) => p, .None => return false }
+                if !is_iri_ucschar(cp) && !is_iri_iprivate(cp) { return false }
+                pos = nxt
+            } else if is_uri_pchar_ascii(b[pos]) || b[pos] == '/' || b[pos] == '?' {
+                pos += 1
+            } else {
+                return false
+            }
+        }
+    }
+
+    // Optional fragment (`ucschar` allowed for IRI, `iprivate` forbidden per RFC 3987 §2.2)
+    if pos < n && b[pos] == '#' {
+        pos += 1
+        while pos < n {
+            if b[pos] == '%' {
+                if !check_pct_at(b, pos) { return false }
+                pos += 3
+            } else if b[pos] >= 0x80u8 && allow_iri {
+                let (cp, nxt) = match decode_utf8_fmt(b, pos) { .Some(p) => p, .None => return false }
+                if !is_iri_ucschar(cp) { return false }
+                pos = nxt
+            } else if is_uri_pchar_ascii(b[pos]) || b[pos] == '/' || b[pos] == '?' {
+                pos += 1
+            } else {
+                return false
+            }
+        }
+    }
+    pos == n
+}
+
+/// Validates RFC 3986 URI (scheme required, ASCII only).
+pub fn is_valid_uri(s: str) -> bool {
+    validate_rfc3986_impl(s, true, false)
+}
+
+/// Validates RFC 3986 URI-reference (scheme optional, ASCII only).
+pub fn is_valid_uri_reference(s: str) -> bool {
+    validate_rfc3986_impl(s, false, false)
+}
+
+/// Validates RFC 3987 IRI (scheme required, Unicode permitted).
+pub fn is_valid_iri(s: str) -> bool {
+    validate_rfc3986_impl(s, true, true)
+}
+
+/// Validates RFC 3987 IRI-reference (scheme optional, Unicode permitted).
+pub fn is_valid_iri_reference(s: str) -> bool {
+    validate_rfc3986_impl(s, false, true)
+}
+
+priv fn is_uri_template_op(b: u8) -> bool {
+    b == '+' || b == '#' || b == '.' || b == '/' || b == ';' || b == '?' || b == '&'
+        || b == '=' || b == ',' || b == '!' || b == '@' || b == '|'
+}
+
+priv fn parse_template_varchar(b: [u8], mut i: u64) -> bool {
+    let n = b.len
+    let start = i
+    while i < n {
+        if is_ascii_alnum(b[i]) || b[i] == '_' {
+            i += 1
+        } else if b[i] == '%' {
+            if !check_pct_at(b, i) { return false }
+            i += 3
+        } else {
+            break
+        }
+    }
+    i > start
+}
+
+priv fn parse_template_varspec(b: [u8], mut i: u64) -> bool {
+    let n = b.len
+    if !parse_template_varchar(b, mut i) { return false }
+    while i < n && b[i] == '.' {
+        i += 1
+        if !parse_template_varchar(b, mut i) { return false }
+    }
+    if i < n {
+        if b[i] == ':' {
+            i += 1
+            if i >= n || b[i] < '1' || b[i] > '9' { return false }
+            i += 1
+            let count: u64 = 1
+            while i < n && is_ascii_digit(b[i]) && count < 4 {
+                i += 1
+                count += 1
+            }
+        } else if b[i] == '*' {
+            i += 1
+        }
+    }
+    true
+}
+
+/// Validates RFC 6570 Level 4 URI Template.
+pub fn is_valid_uri_template(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '{' {
+            i += 1
+            if i >= n { return false }
+            if is_uri_template_op(b[i]) {
+                i += 1
+                if i >= n { return false }
+            }
+            if !parse_template_varspec(b, mut i) { return false }
+            while i < n && b[i] == ',' {
+                i += 1
+                if !parse_template_varspec(b, mut i) { return false }
+            }
+            if i >= n || b[i] != '}' { return false }
+            i += 1
+        } else if c == '}' {
+            return false
+        } else if c == '%' {
+            if !check_pct_at(b, i) { return false }
+            i += 3
+        } else if c <= 0x20u8 || c == 0x7fu8 || c == '"' || c == '<'
+            || c == '>' || c == '\\' || c == '^' || c == '`' || c == '|' {
+            return false
+        } else {
+            i += 1
+        }
+    }
+    true
+}
