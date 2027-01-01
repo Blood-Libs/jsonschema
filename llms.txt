@@ -1,0 +1,29 @@
+# jsonschema (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) multi-draft JSON Schema validator (100% JSON-Schema-Test-Suite, Drafts 4-2020-12)
+
+- Version: v0.2.0
+- Package name: jsonschema
+- Install: `blood pkg add github:Blood-Libs/jsonschema@v0.2.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/jsonschema
+- Docs: https://blood-libs.github.io/jsonschema/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.453 ms vs Rust 0.803 ms (1.77x Rust/Blood)
+- WASM32: Blood 0.971 ms (Rust N/A freestanding)
+- Native ELF: Blood 1355.0 KiB vs Rust 5870.7 KiB (-77%)
+- Peak RSS: Blood 3624 KiB vs Rust 7632 KiB (-53%)
+
+## Modules (8 source files, 9629 LOC, 47 pub fn)
+- `compiler.blood` (1659 LOC, 0 pub fn, 15 pub types)
+- `decimal.blood` (810 LOC, 3 pub fn, 1 pub types)
+- `ecma_regex.blood` (944 LOC, 3 pub fn, 3 pub types)
+- `format.blood` (1158 LOC, 18 pub fn, 0 pub types)
+- `lib.blood` (46 LOC, 7 pub fn, 0 pub types)
+- `pointer.blood` (492 LOC, 13 pub fn, 0 pub types)
+- `types.blood` (225 LOC, 3 pub fn, 6 pub types)
+- `validator.blood` (2226 LOC, 0 pub fn, 0 pub types)
